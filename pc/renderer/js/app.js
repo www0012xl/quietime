@@ -540,7 +540,7 @@
         }</span>
       </button>`;
 
-    $('#versionFoot').textContent = `v${state.version || '1.2.0'}`;
+    $('#versionFoot').textContent = `v${state.version || '1.2.1'}`;
   }
 
   /* ------------------------------------------------------------------ */
@@ -1541,7 +1541,7 @@
             <div class="about-name">静刻<span>Quietime</span></div>
             <div class="about-desc">按时，把世界调成静音。<br />本地运行 · 无需账户 · 不联网</div>
           </div>
-          <div class="about-ver">v${esc(state.version || '1.2.0')}</div>
+          <div class="about-ver">v${esc(state.version || '1.2.1')}</div>
         </div>
       </div>`;
   }

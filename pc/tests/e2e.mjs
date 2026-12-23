@@ -225,7 +225,7 @@ try {
     assert.equal(dom.quickPanel, true, 'quick timer panel is visible on the home page');
     assert.equal(dom.hero, true, 'hero status card is visible on the home page');
     assert.equal(dom.heroTitle, initial.muted ? '此刻，万籁俱寂' : '声音已开启');
-    assert.equal(facts.version, '1.2.0');
+    assert.equal(facts.version, '1.2.1');
     // Default size must be clearly smaller than the full work area: 1080×720-ish with visible margins.
     const { bounds, workArea } = facts;
     assert.ok(bounds.width <= 1088 && bounds.width >= 1060, `unexpected default width ${bounds.width}`);

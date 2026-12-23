@@ -61,6 +61,7 @@ let isQuitting = false;
 let tickTimer = null;
 let countdownTimer = null;
 let floatWindow = null;
+let lastFloatPos = null;
 let tickQueued = false;
 let resizeSaveTimer = null;
 let powerBlockerId = null;
@@ -1265,11 +1266,14 @@ function armCountdownTimer() {
 function ensureFloatWindow() {
   if (floatWindow && !floatWindow.isDestroyed()) return floatWindow;
   const area = screen.getPrimaryDisplay().workArea;
+  const clampToArea = (value, min, max) => Math.max(min, Math.min(max, Math.round(value)));
+  const x = lastFloatPos ? clampToArea(lastFloatPos.x, area.x - 60, area.x + area.width - 44) : area.x + area.width - 124;
+  const y = lastFloatPos ? clampToArea(lastFloatPos.y, area.y - 60, area.y + area.height - 44) : area.y + area.height - 172;
   floatWindow = new BrowserWindow({
     width: 104,
     height: 104,
-    x: area.x + area.width - 124,
-    y: area.y + area.height - 172,
+    x,
+    y,
     frame: false,
     transparent: true,
     backgroundColor: '#00000000',
@@ -1318,7 +1322,15 @@ function sendFloatState() {
 function updateFloatWindow() {
   if (!state) return;
   if (!floatVisible()) {
-    if (floatWindow && !floatWindow.isDestroyed() && floatWindow.isVisible()) floatWindow.hide();
+    stopFloatDrag();
+    if (floatWindow && !floatWindow.isDestroyed()) {
+      // Destroy rather than hide: an idle hidden window would keep a second
+      // renderer process (~70 MB working set) alive for the whole session.
+      const [x, y] = floatWindow.getPosition();
+      lastFloatPos = { x, y };
+      floatWindow.destroy();
+      floatWindow = null;
+    }
     return;
   }
   const win = ensureFloatWindow();
