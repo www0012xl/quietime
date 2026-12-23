@@ -18,6 +18,23 @@ contextBridge.exposeInMainWorld('quietime', {
   deleteSchedule: (id) => ipcRenderer.invoke('schedule:delete', id),
   toggleSchedule: (id, enabled) => ipcRenderer.invoke('schedule:toggle', id, enabled),
   runScheduleNow: (id) => ipcRenderer.invoke('schedule:run-now', id),
+  skipSchedule: (id, mode) => ipcRenderer.invoke('schedule:skip', id, mode),
+  pauseSchedule: (id, until) => ipcRenderer.invoke('schedule:pause', id, until),
+
+  setCalendarException: (payload) => ipcRenderer.invoke('calendar:set-exception', payload),
+
+  quickMute: (payload) => ipcRenderer.invoke('quick:mute', payload),
+  quickDelay: (payload) => ipcRenderer.invoke('quick:delay', payload),
+  cancelTimers: () => ipcRenderer.invoke('quick:cancel-timers'),
+  restoreAll: () => ipcRenderer.invoke('quick:restore-all'),
+  extendSession: (minutes) => ipcRenderer.invoke('session:extend', minutes),
+
+  startFocus: (payload) => ipcRenderer.invoke('focus:start', payload),
+  extendFocus: (minutes) => ipcRenderer.invoke('focus:extend', minutes),
+  stopFocus: () => ipcRenderer.invoke('focus:stop'),
+
+  importMeetings: (filePath) => ipcRenderer.invoke('meeting:import', filePath),
+  clearMeetings: () => ipcRenderer.invoke('meeting:clear'),
 
   toggleMute: () => ipcRenderer.invoke('audio:toggle-mute'),
   refreshAudio: () => ipcRenderer.invoke('audio:refresh'),

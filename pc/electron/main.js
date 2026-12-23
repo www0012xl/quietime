@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, Tray, Menu, ipcMain, Notification, nativeImage, shell, screen, powerMonitor } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, Notification, nativeImage, shell, screen, powerMonitor, powerSaveBlocker, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -14,10 +14,18 @@ const {
   findPreviousOccurrence,
   computeNextRun,
   normalizeScheduleInput,
+  setWorkdayOverrides,
+  parseDateKey,
   formatClock,
+  formatDateKey,
   formatEndClock,
 } = require('./scheduler');
-const { Store, DEFAULT_SETTINGS, defaultState } = require('./store');
+const { Store, DEFAULT_SETTINGS, defaultState, defaultStats } = require('./store');
+const { parseIcs } = require('./ics');
+
+const TRAY_ACTION_LABELS = { lock: '锁定屏幕', displayOff: '关闭显示器', sleep: '进入睡眠' };
+const AWAKE_FOLLOW_TEXT = { none: '', lock: '，随后锁定屏幕', displayOff: '，随后关闭显示器', sleep: '，随后进入睡眠' };
+const REMIND_LEAD_MS = 5 * 60 * 1000;
 
 const APP_TITLE = '静刻';
 
@@ -53,6 +61,9 @@ let isQuitting = false;
 let tickTimer = null;
 let tickQueued = false;
 let resizeSaveTimer = null;
+let powerBlockerId = null;
+let startupReport = null;
+const remindedKeys = new Set();
 
 let audio = { ok: false, muted: false, volume: 50, updatedAt: 0, error: null };
 
@@ -133,6 +144,444 @@ function commit() {
   armScheduler();
 }
 
+/* ------------------------------------------------------------------ */
+/* Stats (local, aggregated per day; no history log)                   */
+/* ------------------------------------------------------------------ */
+
+function recordStat(ts, patch = {}) {
+  if (!state || !state.stats) return;
+  const stats = state.stats;
+  const key = formatDateKey(new Date(ts));
+  if (!stats.days[key]) stats.days[key] = { done: 0, catchUps: 0, skipped: 0, missed: 0, mutedMin: 0, focusMin: 0 };
+  const day = stats.days[key];
+  const mins = (value) => Math.max(1, Math.round(Number(value) || 0));
+
+  if (patch.done) {
+    stats.runs += 1;
+    day.done += 1;
+  }
+  if (patch.catchUp) {
+    stats.catchUps += 1;
+    day.catchUps += 1;
+  }
+  if (patch.skipped) {
+    stats.skipped += 1;
+    day.skipped += 1;
+  }
+  if (patch.missed) {
+    stats.missed += 1;
+    day.missed += 1;
+  }
+  let quietMinutes = 0;
+  if (patch.mutedMin) {
+    const m = mins(patch.mutedMin);
+    stats.mutedMin += m;
+    day.mutedMin += m;
+    quietMinutes += m;
+  }
+  if (patch.focusMin) {
+    const m = mins(patch.focusMin);
+    stats.focusMin += m;
+    day.focusMin += m;
+    quietMinutes += m;
+  }
+  if (quietMinutes > 0) {
+    const wd = new Date(ts).getDay();
+    stats.byWeekday[wd] = (stats.byWeekday[wd] || 0) + quietMinutes;
+  }
+  if (patch.scheduleId) {
+    const id = String(patch.scheduleId);
+    if (!stats.bySchedule[id]) {
+      stats.bySchedule[id] = {
+        name: String(patch.scheduleName || '日程').slice(0, 24),
+        done: 0,
+        catchUps: 0,
+        skipped: 0,
+        missed: 0,
+        mutedMin: 0,
+      };
+    }
+    const item = stats.bySchedule[id];
+    if (patch.scheduleName) item.name = String(patch.scheduleName).slice(0, 24);
+    if (patch.done) item.done += 1;
+    if (patch.catchUp) item.catchUps += 1;
+    if (patch.skipped) item.skipped += 1;
+    if (patch.missed) item.missed += 1;
+    if (patch.mutedMin) item.mutedMin += mins(patch.mutedMin);
+  }
+  const dayKeys = Object.keys(stats.days).sort();
+  while (dayKeys.length > 60) delete stats.days[dayKeys.shift()];
+  const schedKeys = Object.keys(stats.bySchedule);
+  while (schedKeys.length > 80) delete stats.bySchedule[schedKeys.shift()];
+}
+
+/* ------------------------------------------------------------------ */
+/* Keep-awake blocker + audio helpers                                  */
+/* ------------------------------------------------------------------ */
+
+function stopPowerBlocker() {
+  if (powerBlockerId === null) return;
+  try {
+    if (powerSaveBlocker.isStarted(powerBlockerId)) powerSaveBlocker.stop(powerBlockerId);
+  } catch (_) {
+    /* ignore */
+  }
+  powerBlockerId = null;
+}
+
+function startPowerBlocker() {
+  stopPowerBlocker();
+  try {
+    powerBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+    return powerSaveBlocker.isStarted(powerBlockerId);
+  } catch (error) {
+    console.error('[awake]', error);
+    powerBlockerId = null;
+    return false;
+  }
+}
+
+async function restoreAudioTo(base) {
+  const res = base
+    ? await runHelper(['restore', String(base.volume), base.muted ? '1' : '0'])
+    : await runHelper(['unmute']);
+  if (res.ok) applyAudioResult(res);
+  else await refreshAudio();
+  return res;
+}
+
+function clampMinutes(value, min, max) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n) || n < min || n > max) return null;
+  return n;
+}
+
+/* ------------------------------------------------------------------ */
+/* Quick timers: ad-hoc mute sessions, delayed actions, restore-all    */
+/* ------------------------------------------------------------------ */
+
+async function startQuickMute({ minutes, endAt, label } = {}) {
+  const now = Date.now();
+  let end;
+  if (Number.isFinite(Number(endAt))) {
+    end = Math.round(Number(endAt));
+    if (end <= now + 5000 || end > now + 24 * 3600000) {
+      return { ok: false, error: '结束时刻需在接下来 24 小时内。' };
+    }
+  } else {
+    const m = clampMinutes(minutes, 1, 1440);
+    if (m === null) return { ok: false, error: '临时静音时长需在 1 分钟到 24 小时之间。' };
+    end = now + m * 60000;
+  }
+  const current = await runHelper(['status']);
+  if (!current.ok) return { ok: false, error: current.error || '无法读取当前声音状态。' };
+  applyAudioResult(current);
+  const before = { muted: Boolean(current.muted), volume: Math.round(Number(current.volume) || 0) };
+  const res = await runHelper(['mute']);
+  if (!res.ok) return { ok: false, error: res.error || '静音失败。' };
+  applyAudioResult(res);
+  if (state.sessions.length === 0) state.baseline = before;
+  const session = {
+    id: crypto.randomUUID(),
+    scheduleId: null,
+    origin: 'quick',
+    label: String(label || '临时静音').slice(0, 24),
+    action: 'mute',
+    volume: 30,
+    startedAt: now,
+    endAt: end,
+  };
+  state.sessions.push(session);
+  recordStat(now, { mutedMin: Math.max(1, Math.round((end - now) / 60000)) });
+  return { ok: true, session, message: `已静音，将在${formatEndClock(end)}自动恢复。` };
+}
+
+async function extendLatestSession(minutes) {
+  const m = clampMinutes(minutes, 1, 240);
+  if (m === null) return { ok: false, error: '延长时长需在 1 分钟到 4 小时之间。' };
+  if (state.sessions.length === 0) return { ok: false, error: '当前没有进行中的声音会话。' };
+  const latest = state.sessions.slice().sort((a, b) => b.startedAt - a.startedAt)[0];
+  latest.endAt += m * 60000;
+  recordStat(Date.now(), { mutedMin: m });
+  return { ok: true, session: latest, message: `已延长 ${m} 分钟，将在${formatEndClock(latest.endAt)}恢复。` };
+}
+
+async function restoreAllNow() {
+  let acted = false;
+  if (state.focus) {
+    const f = state.focus;
+    if (f.phase === 'focus') {
+      const elapsed = Math.max(1, Math.round((Math.min(Date.now(), f.phaseEndAt) - f.phaseStartedAt) / 60000));
+      recordStat(f.phaseStartedAt, { focusMin: elapsed });
+    }
+    await restoreAudioTo(f.baseline);
+    state.focus = null;
+    acted = true;
+  }
+  if (state.sessions.length > 0) {
+    const base = state.baseline;
+    state.sessions = [];
+    state.baseline = null;
+    const res = await restoreAudioTo(base);
+    acted = true;
+    if (!res.ok) notify('恢复声音失败', `恢复原状失败：${res.error || '未知错误'}`, { force: false });
+  }
+  if (!acted && audio.ok && audio.muted) {
+    const res = await runHelper(['unmute']);
+    if (res.ok) {
+      applyAudioResult(res);
+      acted = true;
+    }
+  }
+  return { ok: acted, message: acted ? '已结束进行中的声音状态并恢复。' : '当前没有需要恢复的声音状态。' };
+}
+
+function addQuickDelay({ action, minutes }) {
+  if (!['lock', 'displayOff', 'sleep'].includes(action)) return { ok: false, error: '不支持的延迟操作。' };
+  const m = clampMinutes(minutes, 1, 720);
+  if (m === null) return { ok: false, error: '延迟时间需在 1 分钟到 12 小时之间。' };
+  if (state.timers.length >= 20) return { ok: false, error: '待执行的快捷操作太多了，请先取消一些。' };
+  const now = Date.now();
+  const timer = {
+    id: crypto.randomUUID(),
+    action,
+    runAt: now + m * 60000,
+    label: `${m} 分钟后${TRAY_ACTION_LABELS[action]}`,
+    createdAt: now,
+  };
+  state.timers.push(timer);
+  return { ok: true, timer, message: `已安排：${timer.label}（${formatEndClock(timer.runAt)}）。` };
+}
+
+async function processDueTimers(now) {
+  if (state.timers.length === 0) return false;
+  const due = state.timers.filter((t) => t.runAt <= now).sort((a, b) => a.runAt - b.runAt);
+  if (due.length === 0) return false;
+  for (const timer of due) {
+    state.timers = state.timers.filter((t) => t.id !== timer.id);
+    if (now - timer.runAt <= INSTANT_GRACE_MS) {
+      const res = await executeEffect(timer.action, 30);
+      if (res.ok) {
+        recordStat(now, { done: true });
+        notify(`已执行 · ${timer.label}`, `快捷操作「${timer.label}」已到点执行。`, { force: false });
+      } else {
+        notify('快捷操作执行失败', `「${timer.label}」执行失败：${res.error || '未知错误'}`, { force: false });
+      }
+    } else {
+      recordStat(now, { skipped: true });
+      notify('已跳过过期快捷操作', `错过了「${timer.label}」（休眠或关闭期间到点），已跳过。`, { force: false });
+    }
+  }
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Focus cycle (pomodoro-style mute/rest loop)                         */
+/* ------------------------------------------------------------------ */
+
+async function startFocus({ focusMin, breakMin, cycles } = {}) {
+  if (state.focus) return { ok: false, error: '已有一个专注循环在进行，请先结束当前循环。' };
+  const fm = clampMinutes(focusMin, 5, 180);
+  const bm = clampMinutes(breakMin, 1, 60);
+  const cy = clampMinutes(cycles, 1, 12);
+  if (fm === null || bm === null || cy === null) return { ok: false, error: '专注循环参数不正确。' };
+  const current = await runHelper(['status']);
+  if (!current.ok) return { ok: false, error: current.error || '无法读取当前声音状态。' };
+  applyAudioResult(current);
+  const baseline = { muted: Boolean(current.muted), volume: Math.round(Number(current.volume) || 0) };
+  const res = await runHelper(['mute']);
+  if (!res.ok) return { ok: false, error: res.error || '静音失败。' };
+  applyAudioResult(res);
+  const now = Date.now();
+  state.focus = {
+    id: crypto.randomUUID(),
+    label: '专注循环',
+    phase: 'focus',
+    cycle: 1,
+    cycles: cy,
+    focusMin: fm,
+    breakMin: bm,
+    phaseStartedAt: now,
+    phaseEndAt: now + fm * 60000,
+    startedAt: now,
+    baseline,
+  };
+  return { ok: true, focus: state.focus, message: `专注开始：静音 ${fm} 分钟，休息 ${bm} 分钟，共 ${cy} 轮。` };
+}
+
+async function advanceFocus(now) {
+  let changed = false;
+  let guard = 0;
+  while (state.focus && state.focus.phaseEndAt <= now && guard < 50) {
+    guard += 1;
+    changed = true;
+    const f = state.focus;
+    if (f.phase === 'focus') {
+      const mins = Math.max(1, Math.round((f.phaseEndAt - f.phaseStartedAt) / 60000));
+      recordStat(f.phaseStartedAt, { focusMin: mins });
+      if (f.cycle >= f.cycles) {
+        await restoreAudioTo(f.baseline);
+        state.focus = null;
+        notify('专注循环完成', `已完成 ${f.cycles} 轮专注（每轮 ${f.focusMin} 分钟），声音已恢复原状。`, { force: false });
+        break;
+      }
+      await restoreAudioTo(f.baseline);
+      f.phase = 'break';
+      f.phaseStartedAt = now;
+      f.phaseEndAt = now + f.breakMin * 60000;
+      notify('休息一下', `第 ${f.cycle}/${f.cycles} 轮专注结束，休息 ${f.breakMin} 分钟，将在${formatEndClock(f.phaseEndAt)}开始下一轮。`, { force: false });
+    } else {
+      if (f.cycle >= f.cycles) {
+        await restoreAudioTo(f.baseline);
+        state.focus = null;
+        break;
+      }
+      f.cycle += 1;
+      f.phase = 'focus';
+      f.phaseStartedAt = now;
+      f.phaseEndAt = now + f.focusMin * 60000;
+      const res = await runHelper(['mute']);
+      if (res.ok) applyAudioResult(res);
+      notify(`专注开始 · 第 ${f.cycle}/${f.cycles} 轮`, `接下来 ${f.focusMin} 分钟保持静音，将在${formatEndClock(f.phaseEndAt)}进入休息。`, { force: false });
+    }
+  }
+  return changed;
+}
+
+function extendFocus(minutes) {
+  const m = clampMinutes(minutes, 1, 60);
+  if (m === null) return { ok: false, error: '延长时间需在 1–60 分钟之间。' };
+  if (!state.focus) return { ok: false, error: '当前没有进行中的专注循环。' };
+  if (state.focus.phase !== 'focus') return { ok: false, error: '休息阶段不需要延长，下一轮会按时开始。' };
+  state.focus.phaseEndAt += m * 60000;
+  return { ok: true, focus: state.focus, message: `已延长 ${m} 分钟，本轮专注将持续到${formatEndClock(state.focus.phaseEndAt)}。` };
+}
+
+async function stopFocus() {
+  if (!state.focus) return { ok: false, error: '当前没有进行中的专注循环。' };
+  const f = state.focus;
+  if (f.phase === 'focus') {
+    const elapsed = Math.max(1, Math.round((Math.min(Date.now(), f.phaseEndAt) - f.phaseStartedAt) / 60000));
+    recordStat(f.phaseStartedAt, { focusMin: elapsed });
+  }
+  await restoreAudioTo(f.baseline);
+  state.focus = null;
+  notify('专注循环已结束', '已结束专注循环并恢复之前的声音状态。', { force: false });
+  return { ok: true, message: '已结束专注循环并恢复声音。' };
+}
+
+/* ------------------------------------------------------------------ */
+/* Keep-awake schedules                                                */
+/* ------------------------------------------------------------------ */
+
+async function startAwakeForSchedule(schedule, { sessionEndAt = null } = {}) {
+  const now = Date.now();
+  const endAt = sessionEndAt && sessionEndAt > now ? sessionEndAt : now + schedule.durationMin * 60000;
+  startPowerBlocker();
+  state.awakeSession = {
+    id: crypto.randomUUID(),
+    scheduleId: schedule.id || null,
+    label: schedule.name,
+    startedAt: now,
+    endAt,
+    afterAction: AFTER_ACTIONS_SET.has(schedule.afterAction) ? schedule.afterAction : 'none',
+  };
+  return { ok: true, awakeEndAt: endAt };
+}
+
+async function expireAwakeSession(now) {
+  const aw = state.awakeSession;
+  if (!aw || aw.endAt > now) return false;
+  state.awakeSession = null;
+  stopPowerBlocker();
+  const after = AFTER_ACTIONS_SET.has(aw.afterAction) ? aw.afterAction : 'none';
+  if (after === 'lock') await runHelper(['lock']);
+  else if (after === 'displayOff') await runHelper(['display-off']);
+  else if (after === 'sleep') await runHelper(['sleep']);
+  notify('保持唤醒结束', `「${aw.label}」的保持唤醒时段已结束${AWAKE_FOLLOW_TEXT[after] || ''}。`, { force: false });
+  return true;
+}
+
+function resumeAwakeBlocker() {
+  if (state.awakeSession && state.awakeSession.endAt > Date.now()) startPowerBlocker();
+}
+
+/* ------------------------------------------------------------------ */
+/* Company workday overrides                                           */
+/* ------------------------------------------------------------------ */
+
+function applyWorkdayOverridesAndRecompute() {
+  setWorkdayOverrides(state.workdayOverrides);
+  const now = new Date();
+  for (const schedule of state.schedules) {
+    if (!schedule.enabled) {
+      schedule.nextRunAt = null;
+      continue;
+    }
+    const next = computeNextRun(schedule, now);
+    if (next === null && schedule.repeat.type === 'once') {
+      schedule.enabled = false;
+      schedule.nextRunAt = null;
+      schedule.lastStatus = 'skipped';
+      schedule.lastError = null;
+    } else {
+      schedule.nextRunAt = next;
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Reminders (5 minutes before start / restore / meeting)              */
+/* ------------------------------------------------------------------ */
+
+function checkReminders(now) {
+  if (!state.settings.reminders) return;
+  const leadEnd = now + REMIND_LEAD_MS;
+  const once = (key, title, body) => {
+    if (remindedKeys.has(key)) return;
+    remindedKeys.add(key);
+    notify(title, body, { force: false });
+  };
+  for (const s of state.schedules) {
+    if (!s.enabled || typeof s.nextRunAt !== 'number') continue;
+    if (s.nextRunAt > now && s.nextRunAt <= leadEnd) {
+      once(
+        `sched:${s.id}:${s.nextRunAt}`,
+        `即将开始 · ${s.name}`,
+        `「${s.name}」将在${formatEndClock(s.nextRunAt)}（约 ${Math.max(1, Math.ceil((s.nextRunAt - now) / 60000))} 分钟后）自动执行。`
+      );
+    }
+  }
+  for (const session of state.sessions) {
+    if (typeof session.endAt === 'number' && session.endAt > now && session.endAt <= leadEnd) {
+      once(
+        `session:${session.id}:${session.endAt}`,
+        `即将恢复 · ${session.label}`,
+        `「${session.label}」将在${formatEndClock(session.endAt)}自动恢复声音，打开静刻可延长 10 分钟或立即恢复。`
+      );
+    }
+  }
+  const f = state.focus;
+  if (f && f.phaseEndAt > now && f.phaseEndAt <= leadEnd) {
+    once(
+      `focus:${f.id}:${f.phaseEndAt}`,
+      f.phase === 'focus' ? '专注即将结束' : '休息即将结束',
+      f.phase === 'focus'
+        ? `第 ${f.cycle}/${f.cycles} 轮专注将在${formatEndClock(f.phaseEndAt)}结束，随后休息 ${f.breakMin} 分钟。`
+        : `休息将在${formatEndClock(f.phaseEndAt)}结束，随后开始第 ${f.cycle + 1}/${f.cycles} 轮专注。`
+    );
+  }
+  for (const ev of state.ics.events || []) {
+    if (ev.startAt > now && ev.startAt <= leadEnd) {
+      once(
+        `meeting:${ev.uid}:${ev.startAt}`,
+        `会议即将开始 · ${ev.title}`,
+        `将在${formatEndClock(ev.startAt)}开始（约 ${Math.max(1, Math.ceil((ev.startAt - now) / 60000))} 分钟后），打开静刻可一键静音至会议结束。`
+      );
+    }
+  }
+}
+
 function normalizeLoadedSchedule(raw) {
   const normalized = normalizeScheduleInput(raw, { allowPastDate: true });
   if (!normalized.ok) return null;
@@ -155,8 +604,15 @@ function normalizeLoadedSchedule(raw) {
     handled = findPreviousOccurrence(schedule, new Date(lastRunAt));
   }
   schedule.lastHandledOccurrence = handled;
+  schedule.afterAction = AFTER_ACTIONS_SET.has(raw.afterAction) ? raw.afterAction : 'none';
+  schedule.skipDates = Array.isArray(raw.skipDates)
+    ? Array.from(new Set(raw.skipDates.filter((key) => parseDateKey(key)))).sort().slice(-40)
+    : [];
+  schedule.pausedUntil = Number.isFinite(raw.pausedUntil) && raw.pausedUntil > 0 ? Math.round(raw.pausedUntil) : null;
   return schedule;
 }
+
+const AFTER_ACTIONS_SET = new Set(['none', 'lock', 'displayOff', 'sleep']);
 
 function initState() {
   store = new Store(path.join(app.getPath('userData'), 'quietime-data.json'));
@@ -165,12 +621,22 @@ function initState() {
     ...defaultState(),
     ...loaded,
     settings: { ...DEFAULT_SETTINGS, ...loaded.settings },
-    stats: { runs: 0, ...loaded.stats },
+    stats: { ...defaultStats(), ...loaded.stats },
     meta: { trayHintShown: false, ...loaded.meta },
   };
   state.sessions = Array.isArray(loaded.sessions) ? loaded.sessions : [];
+  state.timers = Array.isArray(loaded.timers) ? loaded.timers : [];
+  state.focus = loaded.focus || null;
+  state.awakeSession = loaded.awakeSession || null;
+  // If the keep-awake window already ended while the app was closed, drop it
+  // without firing its follow-up action (never put the PC to sleep on boot).
+  if (state.awakeSession && state.awakeSession.endAt <= Date.now()) state.awakeSession = null;
   state.baseline = loaded.baseline || null;
+  state.ics = loaded.ics || { fileName: null, importedAt: 0, events: [] };
+  state.workdayOverrides = loaded.workdayOverrides || { off: [], work: [] };
+  setWorkdayOverrides(state.workdayOverrides);
   if (state.sessions.length === 0) state.baseline = null;
+  startupReport = null;
 
   const now = new Date();
   state.schedules = (loaded.schedules || []).map(normalizeLoadedSchedule).filter(Boolean);
@@ -298,13 +764,18 @@ async function expireDueSessions(now) {
       state.baseline = null;
       let restored = false;
       if (base) {
-        const res = await runHelper(['restore', String(base.volume), base.muted ? '1' : '0']);
+        let res = await runHelper(['restore', String(base.volume), base.muted ? '1' : '0']);
+        if (!res.ok) {
+          // One quick retry covers transient helper/device hiccups before we alarm the user.
+          await new Promise((resolve) => setTimeout(resolve, 700));
+          res = await runHelper(['restore', String(base.volume), base.muted ? '1' : '0']);
+        }
         if (res.ok) {
           applyAudioResult(res);
           restored = true;
         } else {
           await refreshAudio();
-          notify('恢复声音失败', `「${session.label}」已结束，但恢复原状失败：${res.error || '未知错误'}`, {
+          notify('恢复声音失败', `「${session.label}」已结束，但恢复原状失败：${res.error || '未知错误'}。打开静刻可点击「恢复声音」重试。`, {
             force: false,
           });
         }
@@ -370,6 +841,18 @@ function notifyScheduleDone(schedule, sessionEndAt, { catchUp = false, usesResto
   const name = schedule.name;
   const endText = sessionEndAt ? formatEndClock(sessionEndAt) : '';
   const tail = endText ? `，将在${endText}自动恢复` : '';
+  const after = AFTER_ACTIONS_SET.has(schedule.afterAction) ? schedule.afterAction : 'none';
+  const awakeTail = endText ? `${formatEndClock(sessionEndAt)}结束${AWAKE_FOLLOW_TEXT[after]}` : '';
+
+  if (schedule.action === 'awake') {
+    return notify(
+      catchUp ? `已补执行 · 保持唤醒 · ${name}` : `保持唤醒 · ${name}`,
+      catchUp
+        ? `「${name}」的保持唤醒时段仍在进行，电脑将保持唤醒到${awakeTail}。`
+        : `电脑将保持唤醒到${awakeTail}。`,
+      { force: false }
+    );
+  }
 
   if (catchUp) {
     // The occurrence had already started before we could act (boot / wake / late).
@@ -458,16 +941,18 @@ async function syncScheduleOccurrence(schedule, now) {
   if (!Number.isFinite(schedule.lastHandledOccurrence)) schedule.lastHandledOccurrence = null;
   const meta = ACTIONS[schedule.action] || {};
   const isOnce = schedule.repeat.type === 'once';
+  const isAwake = schedule.action === 'awake';
   const prev = findPreviousOccurrence(schedule, now);
   const next = computeNextRun(schedule, new Date(now));
 
   if (prev !== null && schedule.lastHandledOccurrence !== prev) {
     const lateBy = Math.max(0, now - prev);
     const usesRestore = Boolean(meta.restore && schedule.restore && schedule.durationMin);
-    const windowEnd = usesRestore ? prev + schedule.durationMin * 60000 : null;
+    const timedWindow = usesRestore || isAwake;
+    const windowEnd = timedWindow ? prev + schedule.durationMin * 60000 : null;
 
     let shouldRun = false;
-    if (usesRestore) shouldRun = now < windowEnd;
+    if (timedWindow) shouldRun = now < windowEnd;
     else if (isDisruptiveAction(schedule.action)) shouldRun = lateBy <= INSTANT_GRACE_MS;
     else shouldRun = lateBy <= AUDIO_GRACE_MS;
 
@@ -476,12 +961,17 @@ async function syncScheduleOccurrence(schedule, now) {
 
     if (shouldRun) {
       schedule.lastRunAt = now;
-      const res = await startEffectForSchedule(schedule, { sessionEndAt: windowEnd });
+      const res = isAwake
+        ? await startAwakeForSchedule(schedule, { sessionEndAt: windowEnd })
+        : await startEffectForSchedule(schedule, { sessionEndAt: windowEnd });
       if (res.ok) {
+        const catchUp = lateBy > 1500;
         schedule.lastStatus = 'done';
         schedule.lastError = null;
-        state.stats.runs = (state.stats.runs || 0) + 1;
-        notifyScheduleDone(schedule, res.sessionEndAt, { catchUp: lateBy > 1500, usesRestore });
+        const mutedMin = usesRestore ? Math.max(1, Math.round((res.sessionEndAt - now) / 60000)) : 0;
+        recordStat(now, { done: true, catchUp, mutedMin, scheduleId: schedule.id, scheduleName: schedule.name });
+        if (catchUp && startupReport) startupReport.done.push(schedule.name);
+        notifyScheduleDone(schedule, isAwake ? res.awakeEndAt : res.sessionEndAt, { catchUp, usesRestore });
       } else {
         schedule.lastStatus = 'error';
         schedule.lastError = res.error || '执行失败';
@@ -490,6 +980,8 @@ async function syncScheduleOccurrence(schedule, now) {
     } else {
       schedule.lastStatus = isOnce ? 'missed' : 'skipped';
       schedule.lastError = null;
+      recordStat(now, { missed: isOnce, skipped: !isOnce, scheduleId: schedule.id, scheduleName: schedule.name });
+      if (startupReport) startupReport.skipped.push(schedule.name);
     }
 
     if (isOnce) schedule.enabled = false;
@@ -498,6 +990,16 @@ async function syncScheduleOccurrence(schedule, now) {
     schedule.enabled = false;
     if (!schedule.lastStatus) schedule.lastStatus = 'done';
     changed = true;
+  }
+
+  // Keep skip history bounded: recent month plus any future skips.
+  if (Array.isArray(schedule.skipDates) && schedule.skipDates.length > 0) {
+    const keepFrom = formatDateKey(new Date(now - 30 * 86400000));
+    const pruned = schedule.skipDates.filter((key) => key >= keepFrom).slice(-40);
+    if (pruned.length !== schedule.skipDates.length) {
+      schedule.skipDates = pruned;
+      changed = true;
+    }
   }
 
   const desiredNext = schedule.enabled && !(isOnce && prev !== null) ? next : null;
@@ -512,12 +1014,28 @@ async function tick() {
   const now = Date.now();
   let changed = false;
 
-  // Restore expired sessions first, so a new occurrence starting at the same
-  // minute captures the restored state as its baseline.
+  // Focus cycle transitions first (they may restore or mute audio), then the
+  // regular restore sessions, keep-awake expiry and delayed quick actions.
+  if (await advanceFocus(now)) changed = true;
   if (await expireDueSessions(now)) changed = true;
+  if (await expireAwakeSession(now)) changed = true;
+  if (await processDueTimers(now)) changed = true;
 
   for (const schedule of state.schedules.slice()) {
     if (await syncScheduleOccurrence(schedule, Date.now())) changed = true;
+  }
+
+  checkReminders(Date.now());
+
+  if (startupReport) {
+    const { done, skipped } = startupReport;
+    startupReport = null;
+    if (done.length > 0 || skipped.length > 0) {
+      const parts = [];
+      if (done.length > 0) parts.push(`已补执行 ${done.length} 个日程（${done.slice(0, 3).join('、')}）`);
+      if (skipped.length > 0) parts.push(`已跳过 ${skipped.length} 个过期日程（${skipped.slice(0, 3).join('、')}）`);
+      notify('启动检查', `${parts.join('；')}。`, { force: false });
+    }
   }
 
   if (changed) commit();
@@ -555,6 +1073,15 @@ function armScheduler() {
   }
   for (const session of state.sessions) {
     if (typeof session.endAt === 'number') next = Math.min(next, session.endAt);
+  }
+  for (const timer of state.timers) {
+    if (typeof timer.runAt === 'number') next = Math.min(next, timer.runAt);
+  }
+  if (state.focus && typeof state.focus.phaseEndAt === 'number') {
+    next = Math.min(next, state.focus.phaseEndAt);
+  }
+  if (state.awakeSession && typeof state.awakeSession.endAt === 'number') {
+    next = Math.min(next, state.awakeSession.endAt);
   }
 
   const now = Date.now();
@@ -595,18 +1122,35 @@ function refreshTray() {
   if (!tray || tray.isDestroyed() || !state) return;
   const next = nextUpcoming();
   const active = state.sessions.slice().sort((a, b) => a.endAt - b.endAt)[0] || null;
+  const latestSession = state.sessions.slice().sort((a, b) => b.startedAt - a.startedAt)[0] || null;
+  const focus = state.focus;
+  const awake = state.awakeSession;
+  const clockOf = (ts) => formatClock(new Date(ts).getHours(), new Date(ts).getMinutes());
 
   tray.setImage(trayImage(audio.muted));
 
   let tooltip = APP_TITLE;
-  if (active) {
-    tooltip += ` · 自动恢复 ${formatClock(new Date(active.endAt).getHours(), new Date(active.endAt).getMinutes())}`;
+  if (focus) {
+    tooltip += ` · ${focus.phase === 'focus' ? '专注中' : '休息中'} ${focus.cycle}/${focus.cycles} · 至 ${clockOf(focus.phaseEndAt)}`;
+  } else if (active) {
+    tooltip += ` · 自动恢复 ${clockOf(active.endAt)}`;
+  } else if (awake) {
+    tooltip += ` · 保持唤醒至 ${clockOf(awake.endAt)}`;
   } else if (next) {
     tooltip += ` · 下次 ${formatClock(next.hour, next.minute)} ${next.name}`;
   } else {
     tooltip += ' · 还没有日程';
   }
   tray.setToolTip(tooltip);
+
+  // Tray actions mutate state through the same serialized queue as IPC.
+  const act = (fn) => () => {
+    enqueue(async () => {
+      const res = await fn();
+      if (res && res.ok === false) notify('操作未完成', res.error || '操作失败', { force: false });
+      commit();
+    }).catch((error) => console.error('[tray:action]', error));
+  };
 
   const template = [
     { label: '打开静刻', click: () => showWindow() },
@@ -618,14 +1162,45 @@ function refreshTray() {
       },
     },
     { type: 'separator' },
-    {
-      label: next ? `下一次：${formatClock(next.hour, next.minute)} · ${next.name}` : '还没有启用的日程',
-      enabled: false,
-    },
   ];
+
+  if (focus) {
+    template.push({
+      label: `${focus.phase === 'focus' ? '专注中' : '休息中'} · 第 ${focus.cycle}/${focus.cycles} 轮 · 至 ${clockOf(focus.phaseEndAt)}`,
+      enabled: false,
+    });
+    if (focus.phase === 'focus') {
+      template.push({ label: '延长专注 5 分钟', click: act(async () => extendFocus(5)) });
+    }
+    template.push({ label: '结束专注并恢复', click: act(stopFocus) });
+  } else if (latestSession) {
+    template.push(
+      { label: `${latestSession.label} · 至 ${clockOf(latestSession.endAt)} 恢复`, enabled: false },
+      { label: '延长 10 分钟', click: act(() => extendLatestSession(10)) },
+      { label: '立即恢复声音', click: act(restoreAllNow) }
+    );
+  } else {
+    if (audio.ok && audio.muted) {
+      template.push({ label: '立即恢复声音', click: act(restoreAllNow) });
+    }
+    template.push({ label: '临时静音 30 分钟', click: act(() => startQuickMute({ minutes: 30 })) });
+  }
+  if (awake) {
+    template.push({ label: `保持唤醒至 ${clockOf(awake.endAt)} · ${awake.label}`, enabled: false });
+  }
+  if (state.timers.length > 0) {
+    const pending = state.timers.slice().sort((a, b) => a.runAt - b.runAt)[0];
+    template.push({ label: `待执行：${clockOf(pending.runAt)} ${pending.label}`, enabled: false });
+  }
+
+  template.push({ type: 'separator' });
+  template.push({
+    label: next ? `下一次：${formatClock(next.hour, next.minute)} · ${next.name}` : '还没有启用的日程',
+    enabled: false,
+  });
   if (active) {
     template.push({
-      label: `自动恢复：${formatClock(new Date(active.endAt).getHours(), new Date(active.endAt).getMinutes())} · ${active.label}`,
+      label: `自动恢复：${clockOf(active.endAt)} · ${active.label}`,
       enabled: false,
     });
   }
@@ -847,12 +1422,16 @@ function registerIpc() {
         lastStatus: null,
         lastError: null,
         lastHandledOccurrence: null,
+        skipDates: [],
+        pausedUntil: null,
         nextRunAt: null,
       };
       if (schedule.enabled) {
         schedule.nextRunAt = computeNextRun(schedule, now);
         if (schedule.nextRunAt === null) return { ok: false, error: '这个时间已经过去，请调整时间或日期。' };
       }
+      // Occurrences before creation are history, not missed runs.
+      schedule.lastHandledOccurrence = findPreviousOccurrence(schedule, now);
       state.schedules.push(schedule);
       commit();
       requestTick();
@@ -874,10 +1453,14 @@ function registerIpc() {
         lastStatus: normalized.value.enabled ? null : previous.lastStatus,
         nextRunAt: null,
       };
+      const now = new Date();
       if (updated.enabled) {
-        updated.nextRunAt = computeNextRun(updated, new Date());
+        updated.nextRunAt = computeNextRun(updated, now);
         if (updated.nextRunAt === null) return { ok: false, error: '这个时间已经过去，请调整时间或日期。' };
       }
+      // Editing defines the schedule from now on; earlier occurrences must not
+      // be reported as skipped or executed retroactively.
+      updated.lastHandledOccurrence = findPreviousOccurrence(updated, now);
       state.schedules[index] = updated;
       commit();
       requestTick();
@@ -906,6 +1489,7 @@ function registerIpc() {
         }
         schedule.enabled = true;
         schedule.nextRunAt = next;
+        schedule.lastHandledOccurrence = findPreviousOccurrence(schedule, new Date());
         if (['done', 'missed', 'skipped', 'error'].includes(schedule.lastStatus)) {
           schedule.lastStatus = null;
         }
@@ -943,6 +1527,231 @@ function registerIpc() {
     })
   );
 
+  handle('schedule:skip', (id, mode) =>
+    enqueue(async () => {
+      const schedule = state.schedules.find((s) => s.id === id);
+      if (!schedule) return { ok: false, error: '这条日程已经不存在了。' };
+      if (mode !== 'next' && mode !== 'today') return { ok: false, error: '跳过方式不正确。' };
+      const now = Date.now();
+      const next = computeNextRun(schedule, new Date(now));
+      if (next === null) return { ok: false, error: '这条日程已经没有可跳过的下一次了。' };
+      const nextKey = formatDateKey(new Date(next));
+      const todayKey = formatDateKey(new Date(now));
+      if (mode === 'today' && nextKey !== todayKey) {
+        return { ok: false, error: '今天没有待执行的这一次日程。' };
+      }
+      const skipKey = mode === 'today' ? todayKey : nextKey;
+      const previousSkips = Array.isArray(schedule.skipDates) ? schedule.skipDates.slice() : [];
+      schedule.skipDates = Array.from(new Set([...previousSkips, skipKey])).sort().slice(-40);
+      if (schedule.repeat.type === 'once') {
+        schedule.enabled = false;
+        schedule.nextRunAt = null;
+        schedule.lastStatus = 'skipped';
+        schedule.lastError = null;
+      } else {
+        const after = computeNextRun(schedule, new Date(now));
+        if (schedule.enabled && after === null) {
+          schedule.skipDates = previousSkips;
+          return { ok: false, error: '跳过这次后没有可执行的下一次了。' };
+        }
+        schedule.nextRunAt = schedule.enabled ? after : null;
+      }
+      commit();
+      requestTick();
+      const [y, m, d] = skipKey.split('-').map(Number);
+      return { ok: true, state: publicState(), schedule, message: `已跳过 ${m}月${d}日 的这一次` };
+    })
+  );
+
+  handle('schedule:pause', (id, until) =>
+    enqueue(async () => {
+      const schedule = state.schedules.find((s) => s.id === id);
+      if (!schedule) return { ok: false, error: '这条日程已经不存在了。' };
+      const now = Date.now();
+      const previousPause = schedule.pausedUntil;
+      const previousNext = schedule.nextRunAt;
+      const resume = until === null || until === 0 || until === undefined;
+      if (resume) {
+        schedule.pausedUntil = null;
+      } else {
+        const u = Number(until);
+        if (!Number.isFinite(u) || u <= now + 60000) return { ok: false, error: '暂停截止时间需要晚于现在。' };
+        if (u > now + 366 * 86400000) return { ok: false, error: '暂停时间不能超过一年。' };
+        schedule.pausedUntil = Math.round(u);
+      }
+      if (schedule.enabled) {
+        const next = computeNextRun(schedule, new Date(now));
+        if (schedule.pausedUntil && next === null) {
+          schedule.pausedUntil = previousPause;
+          schedule.nextRunAt = previousNext;
+          return { ok: false, error: '暂停到该日期会错过这条日程之后的执行时间。' };
+        }
+        schedule.nextRunAt = next;
+      }
+      // Resuming after a pause must not retroactively handle occurrences that
+      // fell inside the paused window.
+      const nowDate = new Date(now);
+      const prevAfter = findPreviousOccurrence(schedule, nowDate);
+      if (prevAfter !== null && (!Number.isFinite(schedule.lastHandledOccurrence) || prevAfter > schedule.lastHandledOccurrence)) {
+        schedule.lastHandledOccurrence = prevAfter;
+      }
+      commit();
+      requestTick();
+      let message;
+      if (resume) {
+        message = `已恢复「${schedule.name}」的日程`;
+      } else {
+        const d = new Date(schedule.pausedUntil);
+        message = `已暂停「${schedule.name}」到 ${d.getMonth() + 1}月${d.getDate()}日（含当天）`;
+      }
+      return { ok: true, state: publicState(), schedule, message };
+    })
+  );
+
+  handle('calendar:set-exception', (payload) =>
+    enqueue(async () => {
+      if (!payload || typeof payload !== 'object') return { ok: false, error: '参数不正确。' };
+      const date = String(payload.date || '');
+      const kind = String(payload.kind || '');
+      if (!parseDateKey(date)) return { ok: false, error: '请选择有效的日期。' };
+      if (kind !== 'off' && kind !== 'work' && kind !== '') return { ok: false, error: '例外类型不正确。' };
+      const off = (state.workdayOverrides.off || []).filter((k) => k !== date);
+      const work = (state.workdayOverrides.work || []).filter((k) => k !== date);
+      if (kind === 'off') off.push(date);
+      if (kind === 'work') work.push(date);
+      state.workdayOverrides = { off: off.sort().slice(-200), work: work.sort().slice(-200) };
+      applyWorkdayOverridesAndRecompute();
+      commit();
+      requestTick();
+      const label = kind === 'off' ? '放假' : kind === 'work' ? '补班' : '移除例外';
+      return { ok: true, state: publicState(), message: kind ? `已把 ${date} 标记为${label}` : `已移除 ${date} 的例外` };
+    })
+  );
+
+  handle('quick:mute', (payload) =>
+    enqueue(async () => {
+      const input = payload && typeof payload === 'object' ? payload : {};
+      const res = await startQuickMute(input);
+      if (!res.ok) return res;
+      commit();
+      return { ok: true, state: publicState(), message: res.message };
+    })
+  );
+
+  handle('quick:delay', (payload) =>
+    enqueue(async () => {
+      const input = payload && typeof payload === 'object' ? payload : {};
+      const res = addQuickDelay(input);
+      if (!res.ok) return res;
+      commit();
+      return { ok: true, state: publicState(), message: res.message };
+    })
+  );
+
+  handle('quick:cancel-timers', () =>
+    enqueue(async () => {
+      const count = state.timers.length;
+      state.timers = [];
+      commit();
+      return { ok: true, state: publicState(), message: count ? `已取消 ${count} 个待执行的快捷操作` : '没有待执行的快捷操作' };
+    })
+  );
+
+  handle('quick:restore-all', () =>
+    enqueue(async () => {
+      const res = await restoreAllNow();
+      commit();
+      return { ok: true, state: publicState(), message: res.message };
+    })
+  );
+
+  handle('session:extend', (minutes) =>
+    enqueue(async () => {
+      const res = await extendLatestSession(minutes);
+      if (!res.ok) return res;
+      commit();
+      return { ok: true, state: publicState(), message: res.message };
+    })
+  );
+
+  handle('focus:start', (payload) =>
+    enqueue(async () => {
+      const input = payload && typeof payload === 'object' ? payload : {};
+      const res = await startFocus(input);
+      if (!res.ok) return res;
+      commit();
+      return { ok: true, state: publicState(), message: res.message };
+    })
+  );
+
+  handle('focus:extend', (minutes) =>
+    enqueue(async () => {
+      const res = extendFocus(minutes);
+      if (!res.ok) return res;
+      commit();
+      return { ok: true, state: publicState(), message: res.message };
+    })
+  );
+
+  handle('focus:stop', () =>
+    enqueue(async () => {
+      const res = await stopFocus();
+      if (!res.ok) return res;
+      commit();
+      return { ok: true, state: publicState(), message: res.message };
+    })
+  );
+
+  handle('meeting:import', (filePath) =>
+    enqueue(async () => {
+      let target = typeof filePath === 'string' && filePath.trim() ? filePath.trim() : null;
+      if (!target) {
+        const picked = await dialog.showOpenDialog(mainWindow, {
+          title: '选择本地日历文件',
+          filters: [{ name: 'iCalendar 日历 (*.ics)', extensions: ['ics'] }],
+          properties: ['openFile'],
+        });
+        if (picked.canceled || !picked.filePaths || !picked.filePaths[0]) {
+          return { ok: false, cancelled: true, error: '已取消导入。' };
+        }
+        target = picked.filePaths[0];
+      }
+      if (path.extname(target).toLowerCase() !== '.ics') return { ok: false, error: '请选择 .ics 格式的日历文件。' };
+      let stat;
+      try {
+        stat = fs.statSync(target);
+      } catch (_) {
+        return { ok: false, error: '找不到所选的日历文件。' };
+      }
+      if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return { ok: false, error: '日历文件需小于 2 MB。' };
+      let text;
+      try {
+        text = fs.readFileSync(target, 'utf8').replace(/^\uFEFF/, '');
+      } catch (_) {
+        return { ok: false, error: '读取日历文件失败。' };
+      }
+      const parsed = parseIcs(text, { now: Date.now(), horizonDays: 14 });
+      state.ics = { fileName: path.basename(target).slice(0, 120), importedAt: Date.now(), events: parsed.events };
+      for (const key of Array.from(remindedKeys)) if (key.startsWith('meeting:')) remindedKeys.delete(key);
+      commit();
+      return {
+        ok: true,
+        state: publicState(),
+        count: parsed.events.length,
+        message: parsed.events.length ? `已导入 ${parsed.events.length} 个近期会议` : '文件中没有未来 14 天内的会议',
+      };
+    })
+  );
+
+  handle('meeting:clear', () =>
+    enqueue(async () => {
+      state.ics = { fileName: null, importedAt: 0, events: [] };
+      for (const key of Array.from(remindedKeys)) if (key.startsWith('meeting:')) remindedKeys.delete(key);
+      commit();
+      return { ok: true, state: publicState(), message: '已清除导入的会议' };
+    })
+  );
+
   handle('audio:toggle-mute', () => enqueue(toggleMuteInternal));
 
   handle('audio:refresh', () =>
@@ -956,7 +1765,7 @@ function registerIpc() {
     enqueue(async () => {
       if (!patch || typeof patch !== 'object') return { ok: false, error: '设置数据不正确。' };
       let changed = false;
-      for (const key of ['launchAtLogin', 'closeToTray', 'notifications']) {
+      for (const key of ['launchAtLogin', 'closeToTray', 'notifications', 'reminders']) {
         if (typeof patch[key] === 'boolean' && state.settings[key] !== patch[key]) {
           state.settings[key] = patch[key];
           changed = true;
@@ -1018,6 +1827,7 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     initState();
     applyAutoLaunch(state.settings.launchAtLogin);
+    resumeAwakeBlocker();
     registerIpc();
     createWindow();
     createTray();
@@ -1028,7 +1838,9 @@ if (!app.requestSingleInstanceLock()) {
     refreshTray();
 
     // Catch up anything that became due while the PC was off, then arm one
-    // event-driven timer for the next boundary (no polling loop).
+    // event-driven timer for the next boundary (no polling loop). The first
+    // tick reports what was caught up or skipped at startup.
+    startupReport = { done: [], skipped: [] };
     requestTick();
 
     powerMonitor.on('resume', () => requestTick());
@@ -1049,6 +1861,7 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    stopPowerBlocker();
     clearTimeout(resizeSaveTimer);
     rememberWindowSize();
     if (tickTimer) {

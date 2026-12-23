@@ -1,0 +1,629 @@
+/**
+ * E2E regression for 静刻 v1.1 features: quick timers, focus cycle, local
+ * meetings (.ics), new repeat rules, skip/pause, keep-awake, end-time editor
+ * and the local time report. Real Electron + real Windows audio helper.
+ * Run: node tests/e2e-v11.mjs
+ */
+import { _electron as electron } from 'playwright-core';
+import fs from 'node:fs';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const scheduler = require('../electron/scheduler.js');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(__dirname, '..');
+const helperExe = path.join(root, 'native', 'target', 'release', 'quietime-helper.exe');
+const profilesRoot = path.join(root, 'tests', '.tmp');
+const shotsDir = path.join(root, 'screenshots');
+fs.mkdirSync(profilesRoot, { recursive: true });
+fs.mkdirSync(shotsDir, { recursive: true });
+
+function helper(...args) {
+  const out = execFileSync(helperExe, args, { encoding: 'utf8' }).trim();
+  return JSON.parse(out.split(/\r?\n/).pop());
+}
+function restoreBaseline(audio) {
+  return helper('restore', String(audio.volume), audio.muted ? '1' : '0');
+}
+function logStep(label) {
+  console.log(`  ✓ ${label}`);
+}
+const pad2 = (n) => String(n).padStart(2, '0');
+const dateKey = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+const shiftKey = (key, days) => {
+  const [y, m, d] = key.split('-').map(Number);
+  return dateKey(new Date(y, m - 1, d + days));
+};
+function icsStamp(d) {
+  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}T${pad2(d.getHours())}${pad2(d.getMinutes())}00`;
+}
+function expectedNext(sched) {
+  return scheduler.computeNextRun(
+    {
+      hour: sched.hour,
+      minute: sched.minute,
+      repeat: sched.repeat,
+      skipDates: sched.skipDates || [],
+      pausedUntil: sched.pausedUntil || null,
+    },
+    new Date()
+  );
+}
+
+const initial = helper('status');
+helper('unmute');
+console.log('Initial audio restored to unmuted for visible mute/restore checks:', JSON.stringify(helper('status')));
+
+let profileDir = null;
+let dataFile = null;
+let app = null;
+let win = null;
+let pageErrors = [];
+
+function freshProfile(name) {
+  let dir = path.join(profilesRoot, name);
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch (_) {
+    dir = path.join(profilesRoot, `${name}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  profileDir = dir;
+  dataFile = path.join(dir, 'quietime-data.json');
+  return dir;
+}
+function readData() {
+  return JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+}
+function writeData(obj) {
+  fs.writeFileSync(dataFile, JSON.stringify(obj, null, 2));
+}
+function envFor(dir) {
+  const env = { ...process.env, QUIETIME_USER_DATA: dir };
+  delete env.ELECTRON_RUN_AS_NODE;
+  return env;
+}
+async function launch() {
+  app = await electron.launch({ args: ['.'], cwd: root, env: envFor(profileDir), timeout: 30000 });
+  win = await app.firstWindow({ timeout: 20000 });
+  pageErrors = [];
+  win.on('pageerror', (error) => {
+    pageErrors.push(error.message);
+    console.log('  [pageerror]', error.message);
+  });
+  win.on('console', (message) => {
+    if (message.type() === 'error') {
+      pageErrors.push(message.text());
+      console.log('  [console.error]', message.text());
+    }
+  });
+  await win.waitForTimeout(1600);
+}
+async function close() {
+  if (!app) return;
+  const closing = app;
+  app = null;
+  win = null;
+  try {
+    await closing.close();
+  } catch (error) {
+    console.log('  (close warning)', error.message);
+  }
+}
+async function waitAudio(predicate, timeout = 7000) {
+  const started = Date.now();
+  let last = null;
+  while (Date.now() - started < timeout) {
+    last = helper('status');
+    if (last.ok && predicate(last)) return last;
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+  throw new Error('Audio state did not reach expectation: ' + JSON.stringify(last));
+}
+async function waitForData(predicate, timeout = 5000) {
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    const data = readData();
+    if (predicate(data)) return data;
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+  throw new Error('Data did not reach expectation: ' + JSON.stringify(readData()).slice(0, 700));
+}
+function cardByName(name) {
+  const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return win.locator('.schedule-card').filter({ has: win.locator('.s-name', { hasText: new RegExp(`^${escaped}$`) }) });
+}
+async function openCardMenu(name) {
+  const card = cardByName(name);
+  await card.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await win.waitForTimeout(180);
+  const box = await card.boundingBox();
+  assert.ok(box, `schedule card not found: ${name}`);
+  await win.mouse.click(box.x + 260, box.y + box.height / 2, { button: 'right' });
+  await win.waitForSelector('.ctx-menu', { timeout: 3000 });
+  await win.waitForTimeout(180);
+}
+let passed = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`PASS ${String(passed).padStart(2, '0')} — ${name}`);
+  } catch (error) {
+    console.error(`\nFAIL — ${name}`);
+    throw error;
+  }
+}
+
+try {
+  /* ================= profile 1: quick / focus / meetings / report ================= */
+  freshProfile('v11-main');
+  await launch();
+
+  await test('quick mute starts a temporary session, can be extended and restored immediately', async () => {
+    await win.click('#quickPanel [data-action="quick-mute"][data-minutes="15"]');
+    await waitAudio((s) => s.muted === true);
+    let data = await waitForData((d) => d.sessions.length === 1);
+    assert.equal(data.sessions[0].origin, 'quick');
+    assert.equal(data.sessions[0].label, '临时静音');
+    const wantEnd = data.sessions[0].startedAt + 15 * 60000;
+    assert.ok(Math.abs(data.sessions[0].endAt - wantEnd) < 1500, 'quick mute should last 15 minutes');
+    await win.waitForSelector('#activeBox[data-kind="session"]');
+    assert.match(await win.locator('#activeBox').innerText(), /临时静音/);
+    await win.waitForTimeout(350);
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-quick.png') });
+
+    const before = data.sessions[0].endAt;
+    await win.click('#activeBox [data-action="session-extend"]');
+    data = await waitForData((d) => d.sessions.length === 1 && d.sessions[0].endAt > before);
+    assert.ok(Math.abs(data.sessions[0].endAt - (before + 10 * 60000)) < 800, 'extend adds 10 minutes');
+    assert.match(await win.locator('.toast').last().innerText(), /已延长 10 分钟/);
+
+    await win.click('#activeBox [data-action="restore-all"]');
+    await waitAudio((s) => s.muted === false && Math.abs(s.volume - 80) <= 1);
+    data = await waitForData((d) => d.sessions.length === 0 && d.baseline === null);
+    assert.equal(await win.locator('#activeBox').count(), 0);
+    logStep('quick mute → extend 10 min → restore-all brought audio back to unmuted 80%');
+  });
+
+  await test('delayed quick actions are queued and can be cancelled', async () => {
+    await win.click('[data-action="quick-delay"][data-delay="lock"]');
+    let data = await waitForData((d) => d.timers.length === 1);
+    assert.equal(data.timers[0].action, 'lock');
+    assert.ok(data.timers[0].runAt > Date.now() + 29 * 60000, 'timer should be ~30 minutes ahead');
+    await win.waitForSelector('.quick-pending');
+    assert.match(await win.locator('.quick-pending').innerText(), /锁定屏幕/);
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-delay.png') });
+    await win.click('.quick-pending [data-action="cancel-timers"]');
+    await waitForData((d) => d.timers.length === 0);
+    assert.equal(await win.locator('.quick-pending').count(), 0);
+    logStep('30-minute lock timer queued, visible as pending, cancelled cleanly');
+  });
+
+  await test('focus cycle starts, mutes, extends and stops restoring the baseline', async () => {
+    await win.click('[data-action="focus-start"][data-focus="25"]');
+    await waitAudio((s) => s.muted === true);
+    let data = await waitForData((d) => d.focus && d.focus.phase === 'focus');
+    assert.equal(data.focus.cycle, 1);
+    assert.equal(data.focus.cycles, 3);
+    assert.equal(data.focus.baseline.muted, false);
+    assert.ok(Math.abs(data.focus.phaseEndAt - (data.focus.phaseStartedAt + 25 * 60000)) < 1200);
+    await win.waitForSelector('#activeBox[data-kind="focus"]');
+    assert.match(await win.locator('#activeBox').innerText(), /专注中 · 第 1\/3 轮/);
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-focus.png') });
+
+    const before = data.focus.phaseEndAt;
+    await win.click('#activeBox [data-action="focus-extend"]');
+    data = await waitForData((d) => d.focus && d.focus.phaseEndAt > before);
+    assert.ok(Math.abs(data.focus.phaseEndAt - (before + 5 * 60000)) < 800, 'focus extend adds 5 minutes');
+    await win.click('#activeBox [data-action="focus-stop"]');
+    data = await waitForData((d) => d.focus === null);
+    await waitAudio((s) => s.muted === false && Math.abs(s.volume - 80) <= 1);
+    assert.equal(await win.locator('#activeBox').count(), 0);
+    assert.equal(data.stats.focusMin >= 1, true, 'partial focus phase should be counted');
+    logStep('focus started (25+5×3), muted, extended 5 min, stopped and restored unmuted 80%');
+  });
+
+  await test('local .ics meetings can be imported, muted until end, and cleared', async () => {
+    const now = new Date();
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), now.getMinutes() + 5, 0, 0);
+    const end = new Date(start.getTime() + 60 * 60000);
+    const icsPath = path.join(profilesRoot, 'v11-meeting-test.ics');
+    fs.writeFileSync(
+      icsPath,
+      [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'BEGIN:VEVENT',
+        'UID:v11-review@example.com',
+        `DTSTART:${icsStamp(start)}`,
+        `DTEND:${icsStamp(end)}`,
+        'SUMMARY:需求评审会',
+        'LOCATION:线上',
+        'END:VEVENT',
+        'END:VCALENDAR',
+      ].join('\r\n'),
+      'utf8'
+    );
+    const res = await win.evaluate((p) => window.quietime.importMeetings(p), icsPath);
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.count, 1);
+    await win.waitForSelector('.meeting-row');
+    assert.match(await win.locator('.meeting-row').innerText(), /需求评审会/);
+    let state = readData();
+    assert.equal(state.ics.events.length, 1);
+    assert.equal(state.ics.events[0].title, '需求评审会');
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-meeting.png') });
+
+    await win.click('.meeting-row [data-action="meeting-join"]');
+    await waitAudio((s) => s.muted === true);
+    state = await waitForData((d) => d.sessions.length === 1);
+    assert.equal(state.sessions[0].label, '会议静音');
+    assert.equal(state.sessions[0].endAt, res.state.ics.events[0].endAt, 'session should end exactly when the meeting ends');
+    await win.click('#activeBox [data-action="restore-all"]');
+    await waitAudio((s) => s.muted === false);
+    await waitForData((d) => d.sessions.length === 0);
+
+    await win.click('[data-action="meeting-clear"]');
+    await waitForData((d) => d.ics.events.length === 0);
+    assert.equal(await win.locator('.meeting-row').count(), 0);
+    logStep('imported .ics, muted until meeting end via session, restored and cleared');
+  });
+
+  await test('settings time report reflects quiet/focus stats and reminders toggle persists', async () => {
+    await win.click('[data-action="nav"][data-tab="settings"]');
+    await win.waitForTimeout(400);
+    const report = await win.locator('#reportCard').innerText();
+    assert.match(report, /安静时长/);
+    assert.match(report, /专注时长/);
+    assert.match(report, /日程执行排行/);
+    const stats = readData().stats;
+    assert.ok(stats.mutedMin >= 15, 'quick mute minutes counted');
+    assert.ok(stats.focusMin >= 1, 'focus minutes counted');
+    assert.equal(typeof stats.days[dateKey(new Date())].mutedMin, 'number');
+
+    const sw = win.locator('[data-action="toggle-setting"][data-key="reminders"]');
+    await sw.click();
+    await win.waitForTimeout(450);
+    assert.equal(readData().settings.reminders, false);
+    await sw.click();
+    await win.waitForTimeout(450);
+    assert.equal(readData().settings.reminders, true);
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-report.png') });
+    logStep('report card rendered with accumulated quiet/focus stats; reminders setting persisted');
+  });
+
+  assert.deepEqual(pageErrors, [], 'no page errors in main v1.1 profile');
+  await close();
+
+  /* ================= profile 2: rules / overrides / skip / pause / awake editor ================= */
+  freshProfile('v11-rules');
+  await launch();
+
+  await test('new repeat rules save from the editor and via API', async () => {
+    const workday = await win.evaluate(() =>
+      window.quietime.createSchedule({
+        name: '工作日校准',
+        action: 'mute',
+        hour: 9,
+        minute: 0,
+        restore: true,
+        durationMin: 30,
+        repeat: { type: 'weekdays' },
+        enabled: true,
+      })
+    );
+    assert.equal(workday.ok, true, JSON.stringify(workday));
+    const created = workday.schedule;
+    assert.equal(created.nextRunAt, expectedNext(created));
+    await win.waitForTimeout(400);
+
+    // biweekly via the real editor UI
+    await win.click('.add-btn');
+    await win.waitForSelector('.sheet-layer');
+    await win.waitForTimeout(250);
+    await win.fill('#nameInput', '隔周例会');
+    await win.click('[data-repeat="biweekly"]');
+    for (const d of [2, 4, 5]) await win.click(`#weekdayRow [data-day="${d}"]`);
+    await win.waitForTimeout(200);
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-editor-biweekly.png') });
+    await win.click('#sheetDone');
+    await win.waitForSelector('.sheet-layer', { state: 'detached', timeout: 5000 }).catch(() => {});
+    let data = await waitForData((d) => d.schedules.some((s) => s.name === '隔周例会'));
+    let bi = data.schedules.find((s) => s.name === '隔周例会');
+    assert.equal(bi.repeat.type, 'biweekly');
+    assert.deepEqual(bi.repeat.days, [1, 3]);
+    assert.equal(bi.repeat.anchor, scheduler.formatDateKey(scheduler.parseDateKey(bi.repeat.anchor)));
+    assert.ok(bi.nextRunAt > Date.now());
+    assert.equal(bi.nextRunAt, expectedNext(bi));
+    assert.match(await cardByName('隔周例会').innerText(), /隔周一、三/);
+
+    // cycle via the real editor UI
+    await win.click('.add-btn');
+    await win.waitForSelector('.sheet-layer');
+    await win.waitForTimeout(250);
+    await win.fill('#nameInput', '轮班测试');
+    await win.click('[data-repeat="cycle"]');
+    await win.click('[data-cycle="work"][data-delta="-1"]');
+    await win.click('[data-cycle="work"][data-delta="-1"]');
+    await win.click('[data-cycle="rest"][data-delta="1"]');
+    await win.waitForTimeout(150);
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-editor-cycle.png') });
+    await win.click('#sheetDone');
+    await win.waitForSelector('.sheet-layer', { state: 'detached', timeout: 5000 }).catch(() => {});
+    data = await waitForData((d) => d.schedules.some((s) => s.name === '轮班测试'));
+    const cycle = data.schedules.find((s) => s.name === '轮班测试');
+    assert.equal(cycle.repeat.type, 'cycle');
+    assert.equal(cycle.repeat.workDays, 2);
+    assert.equal(cycle.repeat.restDays, 3);
+    assert.equal(cycle.repeat.anchor, dateKey(new Date()));
+    assert.ok(cycle.nextRunAt > Date.now());
+
+    const extras = [
+      ['大小周值班', { type: 'bigsmall', anchor: dateKey(new Date()) }],
+      ['每月第二个周一', { type: 'monthlyNth', nth: 2, weekday: 1 }],
+      ['每月最后工作日', { type: 'monthlyWorkday', which: 'last' }],
+    ];
+    for (const [name, repeat] of extras) {
+      const r = await win.evaluate(
+        (payload) => window.quietime.createSchedule(payload),
+        { name, action: 'mute', hour: 10, minute: 0, restore: false, durationMin: 30, repeat, enabled: true }
+      );
+      assert.equal(r.ok, true, `${name}: ${JSON.stringify(r)}`);
+      assert.equal(r.schedule.nextRunAt, expectedNext(r.schedule), `${name} nextRunAt should follow the rule`);
+      assert.ok(r.schedule.nextRunAt > Date.now());
+    }
+    logStep('biweekly & cycle saved from editor; bigsmall / monthlyNth / monthlyWorkday saved via API with valid next runs');
+  });
+
+  await test('company workday exceptions change statutory next run and can be removed', async () => {
+    let data = readData();
+    const sched = data.schedules.find((s) => s.name === '工作日校准');
+    const oldNext = sched.nextRunAt;
+    const nextKey = scheduler.formatDateKey(new Date(oldNext));
+    assert.equal(oldNext, expectedNext(sched));
+
+    await win.click('[data-action="nav"][data-tab="settings"]');
+    await win.waitForTimeout(350);
+    await win.fill('#overrideDate', nextKey);
+    await win.click('[data-action="add-override"]');
+    data = await waitForData((d) => d.workdayOverrides.off.includes(nextKey));
+    const after = data.schedules.find((s) => s.name === '工作日校准');
+    assert.notEqual(after.nextRunAt, oldNext, 'next run should move past the company holiday');
+    assert.equal(scheduler.formatDateKey(new Date(after.nextRunAt)), shiftKey(nextKey, 1), 'next weekday after Dec 24 is Dec 25');
+    assert.match(await win.locator('#overrideCard').innerText(), /放假/);
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-overrides.png') });
+
+    await win.click(`#overrideCard [data-action="remove-override"][data-date="${nextKey}"]`);
+    data = await waitForData((d) => d.workdayOverrides.off.length === 0);
+    assert.equal(data.schedules.find((s) => s.name === '工作日校准').nextRunAt, oldNext);
+    await win.click('[data-action="nav"][data-tab="schedules"]');
+    await win.waitForTimeout(350);
+    logStep(`company holiday ${nextKey} skipped and removed, next run returned to ${scheduler.formatDateKey(new Date(oldNext))}`);
+  });
+
+  await test('skip next / pause until date / resume work from the card menu', async () => {
+    let data = readData();
+    const sched0 = data.schedules.find((s) => s.name === '工作日校准');
+    const firstNext = sched0.nextRunAt;
+    const firstKey = scheduler.formatDateKey(new Date(firstNext));
+
+    await openCardMenu('工作日校准');
+    await win.click('.ctx-item[data-menu-action="skip-next"]');
+    data = await waitForData((d) => {
+      const s = d.schedules.find((x) => x.name === '工作日校准');
+      return s.skipDates.includes(firstKey);
+    });
+    let sched = data.schedules.find((s) => s.name === '工作日校准');
+    const afterSkip = sched.nextRunAt;
+    assert.notEqual(afterSkip, firstNext);
+    assert.equal(afterSkip, expectedNext(sched));
+    assert.ok(afterSkip > firstNext);
+    await win.waitForTimeout(350);
+    assert.match(await cardByName('工作日校准').innerText(), /已跳过 1 次/);
+
+    // Pause through the dialog until a date two days after the skipped occurrence.
+    const base = new Date(afterSkip);
+    const pauseKey = dateKey(new Date(base.getFullYear(), base.getMonth(), base.getDate() + 2));
+    await openCardMenu('工作日校准');
+    await win.click('.ctx-item[data-menu-action="pause"]');
+    await win.waitForSelector('.mini-dialog');
+    await win.waitForTimeout(220);
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-pause.png') });
+    await win.fill('#pauseDate', pauseKey);
+    await win.click('#pauseConfirm');
+    data = await waitForData((d) => d.schedules.find((x) => x.name === '工作日校准').pausedUntil !== null);
+    sched = data.schedules.find((s) => s.name === '工作日校准');
+    const expectedUntil = new Date(Number(pauseKey.slice(0, 4)), Number(pauseKey.slice(5, 7)) - 1, Number(pauseKey.slice(8, 10)) + 1).getTime() - 1;
+    assert.equal(sched.pausedUntil, expectedUntil);
+    assert.equal(sched.nextRunAt, expectedNext(sched));
+    assert.ok(scheduler.formatDateKey(new Date(sched.nextRunAt)) > pauseKey, 'next run must be after the paused date');
+    await win.waitForTimeout(350);
+    assert.match(await cardByName('工作日校准').innerText(), /已暂停至/);
+
+    await openCardMenu('工作日校准');
+    await win.click('.ctx-item[data-menu-action="resume"]');
+    data = await waitForData((d) => d.schedules.find((x) => x.name === '工作日校准').pausedUntil === null);
+    sched = data.schedules.find((s) => s.name === '工作日校准');
+    assert.equal(sched.nextRunAt, afterSkip, 'resume returns to the first non-skipped occurrence');
+    assert.equal(await cardByName('工作日校准').locator('.pill-paused').count(), 0);
+    logStep(`skipped ${firstKey}, paused through ${pauseKey}, resumed back to ${scheduler.formatDateKey(new Date(afterSkip))}`);
+  });
+
+  await test('keep-awake schedule supports end-time input and follow-up action in the editor', async () => {
+    const create = await win.evaluate(() =>
+      window.quietime.createSchedule({
+        name: '夜间下载',
+        action: 'awake',
+        hour: 23,
+        minute: 30,
+        durationMin: 60,
+        afterAction: 'sleep',
+        repeat: { type: 'daily' },
+        enabled: true,
+      })
+    );
+    assert.equal(create.ok, true, JSON.stringify(create));
+    await win.waitForTimeout(450);
+    assert.match(await cardByName('夜间下载').innerText(), /保持唤醒 1 小时 → 睡眠/);
+
+    await cardByName('夜间下载').click();
+    await win.waitForSelector('.sheet-layer');
+    await win.waitForTimeout(300);
+    assert.equal(await win.locator('#restoreTitle').innerText(), '保持唤醒时长');
+    await win.click('#durationModeSeg [data-duration-mode="end"]');
+    await win.fill('#endTimeInput', '07:00');
+    await win.waitForTimeout(250);
+    const hint = await win.locator('#endTimeHint').innerText();
+    assert.match(hint, /次日 07:00/);
+    assert.match(hint, /共 7 小时 30 分/);
+    await win.click('#afterActionSeg [data-after="displayOff"]');
+    await win.waitForTimeout(150);
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-editor-awake.png') });
+    await win.click('#sheetDone');
+    await win.waitForSelector('.sheet-layer', { state: 'detached', timeout: 5000 }).catch(() => {});
+    const data = await waitForData((d) => {
+      const s = d.schedules.find((x) => x.name === '夜间下载');
+      return s && s.durationMin === 450;
+    });
+    const sched = data.schedules.find((s) => s.name === '夜间下载');
+    assert.equal(sched.afterAction, 'displayOff');
+    assert.equal(sched.durationMin, 450);
+    assert.equal(sched.restore, false);
+    await win.waitForTimeout(350);
+    assert.match(await cardByName('夜间下载').innerText(), /保持唤醒 7 小时 30 分 → 关屏/);
+    logStep('awake schedule edited to end-time mode: 23:30 → next-day 07:00 = 7h30m, follow-up changed to display-off');
+  });
+
+  assert.deepEqual(pageErrors, [], 'no page errors in v1.1 rules profile');
+  await close();
+
+  /* ================= profile 3: seeded engine checks (awake + focus transitions) ================= */
+  freshProfile('v11-engine');
+  {
+    const start = new Date(Date.now() - 60 * 1000);
+    writeData({
+      version: 1,
+      schedules: [
+        {
+          name: '夜间维护',
+          action: 'awake',
+          volume: 30,
+          hour: start.getHours(),
+          minute: start.getMinutes(),
+          restore: false,
+          durationMin: 10,
+          afterAction: 'none',
+          repeat: { type: 'daily' },
+          enabled: true,
+          id: 'seed-awake',
+          createdAt: Date.now() - 3600000,
+          lastRunAt: null,
+          lastStatus: null,
+          lastError: null,
+          lastHandledOccurrence: null,
+          skipDates: [],
+          pausedUntil: null,
+        },
+      ],
+      sessions: [],
+      timers: [],
+      focus: null,
+      baseline: null,
+      settings: { reminders: false, notifications: false },
+      meta: {},
+    });
+  }
+  await launch();
+
+  await test('keep-awake occurrence inside its window catches up on boot and expires cleanly', async () => {
+    let data = await waitForData((d) => d.awakeSession);
+    const sched = data.schedules.find((s) => s.id === 'seed-awake');
+    const occ = scheduler.findPreviousOccurrence(sched, new Date());
+    assert.ok(occ, 'previous awake occurrence should exist');
+    assert.equal(data.awakeSession.endAt, occ + 10 * 60000, 'awake end keeps original start + duration');
+    assert.equal(data.awakeSession.afterAction, 'none');
+    await win.waitForSelector('#activeBox[data-kind="awake"]', { timeout: 4000 });
+    assert.match(await win.locator('#activeBox').innerText(), /保持唤醒 · 夜间维护/);
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-awake.png') });
+    assert.equal(data.schedules[0].lastStatus, 'done');
+    logStep('seeded awake window caught up: blocker session ends at original start + 10 min');
+
+    await close();
+    data = readData();
+    data.awakeSession.endAt = Date.now() + 900;
+    writeData(data);
+    await launch();
+    data = await waitForData((d) => d.awakeSession === null, 5000);
+    assert.equal(data.awakeSession, null);
+    assert.equal(await win.locator('#activeBox').count(), 0, 2000);
+    logStep('awake session expired at its end time, cleared without follow-up action');
+  });
+
+  await test('focus cycle advances focus → break → next cycle and stops restoring baseline', async () => {
+    await close();
+    let data = readData();
+    data.schedules = [];
+    const now = Date.now();
+    data.focus = {
+      id: 'seed-focus',
+      label: '专注循环',
+      phase: 'focus',
+      cycle: 1,
+      cycles: 2,
+      focusMin: 25,
+      breakMin: 5,
+      phaseStartedAt: now - 2000,
+      phaseEndAt: now - 500,
+      startedAt: now - 2000,
+      baseline: { muted: false, volume: 80 },
+    };
+    writeData(data);
+    await launch();
+    data = await waitForData((d) => d.focus && d.focus.phase === 'break', 5000);
+    assert.equal(data.focus.cycle, 1, 'break still belongs to cycle 1');
+    assert.ok(data.focus.phaseEndAt > Date.now() + 4 * 60000, 'break lasts ~5 minutes');
+    await win.waitForSelector('#activeBox[data-kind="focus"]', { timeout: 4000 });
+    assert.match(await win.locator('#activeBox').innerText(), /休息中 · 第 1\/2 轮/);
+    await waitAudio((s) => s.muted === false);
+    const afterBreakStart = data.stats.focusMin;
+    assert.ok(afterBreakStart >= 1, 'completed focus phase minutes were recorded');
+
+    await close();
+    data = readData();
+    data.focus.phase = 'break';
+    data.focus.phaseStartedAt = Date.now() - 2000;
+    data.focus.phaseEndAt = Date.now() - 300;
+    writeData(data);
+    helper('unmute');
+    await launch();
+    data = await waitForData((d) => d.focus && d.focus.cycle === 2 && d.focus.phase === 'focus', 5000);
+    await waitAudio((s) => s.muted === true);
+    await win.waitForSelector('#activeBox[data-kind="focus"]', { timeout: 4000 });
+    assert.match(await win.locator('#activeBox').innerText(), /专注中 · 第 2\/2 轮/);
+    assert.ok(data.focus.phaseEndAt > Date.now() + 24 * 60000, 'cycle 2 runs for ~25 minutes');
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-focus-cycle2.png') });
+
+    await win.click('#activeBox [data-action="focus-stop"]');
+    data = await waitForData((d) => d.focus === null, 5000);
+    await waitAudio((s) => s.muted === false && Math.abs(s.volume - 80) <= 1);
+    assert.equal(await win.locator('#activeBox').count(), 0);
+    logStep('seeded focus moved focus→break, break→cycle 2 (muted again), manual stop restored unmuted 80%');
+  });
+
+  assert.deepEqual(pageErrors, [], 'no page errors in seeded engine profile');
+  await close();
+
+  console.log(`\n${passed} v1.1 test group(s) passed.`);
+} catch (error) {
+  console.error('\nE2E v1.1 FAILED:', error);
+  process.exitCode = 1;
+} finally {
+  await close();
+  const restored = restoreBaseline(initial);
+  console.log('Restored original audio state:', JSON.stringify(restored));
+}

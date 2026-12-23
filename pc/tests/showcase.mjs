@@ -71,14 +71,22 @@ try {
 
   await win.screenshot({ path: path.join(shotsDir, 'schedules.png') });
 
-  // Right-click menu on the first schedule card.
-  const menuBox = await win.locator('.schedule-card').first().boundingBox();
+  // Right-click menu on the first schedule card (scroll it into view first:
+  // the quick-timer card now sits above the list).
+  const firstCard = win.locator('.schedule-card').first();
+  await firstCard.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await win.waitForTimeout(220);
+  const menuBox = await firstCard.boundingBox();
   await win.mouse.click(menuBox.x + 280, menuBox.y + menuBox.height / 2, { button: 'right' });
   await win.waitForSelector('.ctx-menu');
   await win.waitForTimeout(300);
   await win.screenshot({ path: path.join(shotsDir, 'context-menu.png') });
   await win.keyboard.press('Escape');
   await win.waitForTimeout(350);
+  await win.evaluate(() => {
+    document.querySelector('#main').scrollTop = 0;
+  });
+  await win.waitForTimeout(260);
 
   // Toggle once and capture the opposite audio state, then toggle back.
   await win.click('.hero [data-action="hero-mute"]');

@@ -109,7 +109,10 @@ function cardByName(name) {
   return win.locator('.schedule-card').filter({ has: win.locator('.s-name', { hasText: new RegExp(`^${escaped}$`) }) });
 }
 async function openCardMenu(name) {
-  const box = await cardByName(name).boundingBox();
+  const card = cardByName(name);
+  await card.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await win.waitForTimeout(180);
+  const box = await card.boundingBox();
   assert.ok(box, `schedule card not found: ${name}`);
   await win.mouse.click(box.x + 260, box.y + box.height / 2, { button: 'right' });
   await win.waitForSelector('.ctx-menu', { timeout: 3000 });
@@ -203,6 +206,7 @@ try {
         activeView: document.querySelector('.view.active')?.id,
         sheetOpen: Boolean(document.querySelector('.sheet-layer')),
         emptyVisible: Boolean(document.querySelector('.empty')),
+        quickPanel: Boolean(document.querySelector('#quickPanel')),
         heroTitle: document.querySelector('.hero-title')?.textContent,
         scrollHeight: main.scrollHeight,
         clientHeight: main.clientHeight,
@@ -214,8 +218,9 @@ try {
     assert.equal(dom.activeView, 'view-schedules');
     assert.equal(dom.sheetOpen, false, 'no editor/new-schedule sheet may open on launch');
     assert.equal(dom.emptyVisible, true);
+    assert.equal(dom.quickPanel, true, 'quick timer panel is visible on the home page');
     assert.equal(dom.heroTitle, initial.muted ? '此刻，万籁俱寂' : '声音已开启');
-    assert.equal(facts.version, '1.0.4');
+    assert.equal(facts.version, '1.1.0');
     // Default size must be clearly smaller than the full work area: 1080×720-ish with visible margins.
     const { bounds, workArea } = facts;
     assert.ok(bounds.width <= 1088 && bounds.width >= 1060, `unexpected default width ${bounds.width}`);
@@ -226,8 +231,7 @@ try {
     const cy = workArea.y + (workArea.height - bounds.height) / 2;
     assert.ok(Math.abs(bounds.x - cx) <= 5, `window not horizontally centered: x=${bounds.x}, expected≈${cx}`);
     assert.ok(Math.abs(bounds.y - cy) <= 5, `window not vertically centered: y=${bounds.y}, expected≈${cy}`);
-    assert.ok(dom.scrollHeight <= dom.clientHeight + 1, `empty page overflows: ${dom.scrollHeight}/${dom.clientHeight}`);
-    logStep(`home only (no sheet), window ${bounds.width}×${bounds.height} centered at (${bounds.x}, ${bounds.y}), empty page ${dom.scrollHeight}/${dom.clientHeight}`);
+    logStep(`home only (no sheet), window ${bounds.width}×${bounds.height} centered at (${bounds.x}, ${bounds.y}), quick panel present, page height ${dom.scrollHeight}/${dom.clientHeight}`);
   });
 
   await test('hero mute button controls real Windows audio and plays a state-swap animation', async () => {
@@ -764,6 +768,8 @@ try {
 
   await test('right-click schedule menu offers edit, run-now, toggle, duplicate and two-step delete', async () => {
     const target = cardByName('滚轮日程');
+    await target.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    await win.waitForTimeout(180);
     const box = await target.boundingBox();
     await win.mouse.click(box.x + 260, box.y + box.height / 2, { button: 'right' });
     await win.waitForSelector('.ctx-menu', { timeout: 3000 });
@@ -779,7 +785,13 @@ try {
         vh: window.innerHeight,
       };
     });
-    assert.deepEqual(info.items, ['编辑日程', '立即试运行', '停用日程', '复制日程', '删除日程']);
+    assert.equal(info.items[0], '编辑日程');
+    assert.equal(info.items[1], '立即试运行');
+    assert.ok(info.items.some((t) => t.startsWith('跳过下一次')), 'menu should offer skip-next');
+    assert.ok(info.items.includes('暂停到…'), 'menu should offer pause-until');
+    assert.ok(info.items.includes('停用日程'));
+    assert.ok(info.items.includes('复制日程'));
+    assert.ok(info.items.includes('删除日程'));
     assert.match(info.meta, /每天/);
     assert.ok(info.rect.x >= 6 && info.rect.y >= 6, `menu should keep a margin: ${JSON.stringify(info.rect)}`);
     assert.ok(info.rect.x + info.rect.w <= info.vw - 6, 'menu must stay inside viewport horizontally');
@@ -848,7 +860,7 @@ try {
     await win.keyboard.press('Shift+F10');
     await win.waitForSelector('.ctx-menu');
     await win.waitForTimeout(200);
-    assert.equal(await win.locator('.ctx-item').count(), 5);
+    assert.ok((await win.locator('.ctx-item').count()) >= 7, 'audio menu includes skip and pause entries on top of the original five');
     await win.keyboard.press('ArrowDown');
     assert.equal(await win.evaluate(() => document.activeElement?.dataset.menuAction), 'run');
     await win.keyboard.press('Escape');
@@ -888,12 +900,18 @@ try {
     assert.equal(lock.ok, true, JSON.stringify(lock));
     await win.waitForTimeout(450);
     const lockCard = cardByName('锁屏测试');
+    await lockCard.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    await win.waitForTimeout(180);
     const lbox = await lockCard.boundingBox();
     await win.mouse.click(lbox.x + 260, lbox.y + lbox.height / 2, { button: 'right' });
     await win.waitForSelector('.ctx-menu');
     await win.waitForTimeout(180);
     const lockItems = await win.evaluate(() => [...document.querySelectorAll('.ctx-item')].map((b) => b.innerText.trim()));
-    assert.deepEqual(lockItems, ['编辑日程', '停用日程', '复制日程', '删除日程']);
+    assert.equal(lockItems[0], '编辑日程');
+    assert.ok(lockItems.some((t) => t.startsWith('跳过下一次')), 'non-audio menu should still offer skip-next');
+    assert.ok(lockItems.includes('暂停到…'), 'non-audio menu should still offer pause');
+    assert.ok(lockItems.includes('停用日程') && lockItems.includes('复制日程') && lockItems.includes('删除日程'));
+    assert.ok(!lockItems.some((t) => t.includes('立即试运行')), 'run-now must stay hidden for non-audio schedules');
     await win.keyboard.press('Escape');
     await win.waitForTimeout(260);
     const cleaned = await win.evaluate((id) => window.quietime.deleteSchedule(id), lock.schedule.id);

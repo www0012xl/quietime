@@ -28,11 +28,20 @@
     },
     lock: { label: '锁定屏幕', tile: 'tile-lock', icon: 'lock', short: '锁定屏幕' },
     displayOff: { label: '关闭显示器', tile: 'tile-displayOff', icon: 'monitorOff', short: '关闭显示器' },
+    awake: {
+      label: '保持唤醒',
+      tile: 'tile-awake',
+      icon: 'sun',
+      short: '保持唤醒',
+      durationCaption: '保持唤醒时长',
+    },
     sleep: { label: '进入睡眠', tile: 'tile-sleep', icon: 'moon', short: '进入睡眠' },
   };
-  const ACTION_ORDER = ['mute', 'unmute', 'volume', 'lock', 'displayOff', 'sleep'];
+  const ACTION_ORDER = ['mute', 'unmute', 'volume', 'lock', 'displayOff', 'awake', 'sleep'];
   const RESTORE_ACTIONS = new Set(['mute', 'volume']);
   const AUDIO_ACTIONS = new Set(['mute', 'unmute', 'volume']);
+  const AFTER_ACTION_LABELS = { none: '仅结束', lock: '锁屏', displayOff: '关屏', sleep: '睡眠' };
+  const AFTER_ACTION_SHORT = { none: '', lock: ' → 锁屏', displayOff: ' → 关屏', sleep: ' → 睡眠' };
 
   const REPEAT_OPTIONS = [
     { type: 'once', label: '仅一次' },
@@ -40,6 +49,15 @@
     { type: 'weekdays', label: '工作日' },
     { type: 'weekends', label: '周末' },
     { type: 'custom', label: '自定义' },
+    { type: 'biweekly', label: '隔周' },
+    { type: 'bigsmall', label: '大小周' },
+    { type: 'cycle', label: '轮班' },
+    { type: 'monthlyNth', label: '每月周几' },
+    { type: 'monthlyWorkday', label: '每月工作日' },
+  ];
+  const FOCUS_PRESETS = [
+    { focusMin: 25, breakMin: 5, cycles: 3, label: '25+5 分 × 3 轮' },
+    { focusMin: 45, breakMin: 10, cycles: 2, label: '45+10 分 × 2 轮' },
   ];
   const WEEKDAYS = [
     { d: 0, label: '日' },
@@ -158,26 +176,141 @@
     return hours ? `${lead}${days} 天 ${hours} 小时` : `${lead}${days} 天`;
   }
 
+  function weekdayLabels(days) {
+    const order = [1, 2, 3, 4, 5, 6, 0];
+    return order.filter((d) => days.includes(d)).map((d) => WEEKDAYS[d].label).join('、');
+  }
+
   function shortRepeatLabel(schedule) {
     const repeat = schedule.repeat || {};
-    if (repeat.type === 'once') return '仅一次';
-    if (repeat.type === 'daily') return '每天';
-    if (repeat.type === 'weekdays') return '法定工作日';
-    if (repeat.type === 'weekends') return '周末';
-    const days = Array.from(new Set(repeat.days || []));
-    if (days.length === 7) return '每天';
-    if (days.length === 0) return '自定义';
-    const order = [1, 2, 3, 4, 5, 6, 0];
-    return `每周${order
-      .filter((d) => days.includes(d))
-      .map((d) => WEEKDAYS[d].label)
-      .join('、')}`;
+    switch (repeat.type) {
+      case 'once':
+        return '仅一次';
+      case 'daily':
+        return '每天';
+      case 'weekdays':
+        return '法定工作日';
+      case 'weekends':
+        return '周末';
+      case 'biweekly': {
+        const days = Array.from(new Set(repeat.days || []));
+        return days.length ? `隔周${weekdayLabels(days)}` : '隔周';
+      }
+      case 'bigsmall':
+        return '大小周';
+      case 'cycle':
+        return `上${repeat.workDays || 1}休${repeat.restDays || 1}`;
+      case 'monthlyNth': {
+        const wd = (WEEKDAYS[repeat.weekday] || { label: '一' }).label;
+        return repeat.nth === -1 ? `每月末个周${wd}` : `每月第${repeat.nth}个周${wd}`;
+      }
+      case 'monthlyWorkday':
+        return repeat.which === 'last' ? '每月末工作日' : '每月首个工作日';
+      default: {
+        const days = Array.from(new Set(repeat.days || []));
+        if (days.length === 7) return '每天';
+        if (days.length === 0) return '自定义';
+        return `每周${weekdayLabels(days)}`;
+      }
+    }
   }
 
   function actionSummary(schedule) {
     if (schedule.action === 'volume') return `音量 ${schedule.volume}%`;
+    if (schedule.action === 'awake') {
+      return `保持唤醒 ${formatDuration(schedule.durationMin)}${AFTER_ACTION_SHORT[schedule.afterAction] || ''}`;
+    }
     const meta = ACTION_META[schedule.action];
     return meta ? meta.short : '执行操作';
+  }
+
+  function formatClockTime(ts) {
+    return formatClock(ts);
+  }
+
+  function formatShortWhen(ts) {
+    if (!Number.isFinite(ts)) return '';
+    const d = new Date(ts);
+    const now = new Date();
+    const diff = Math.round((startOfDay(d).getTime() - startOfDay(now).getTime()) / 86400000);
+    const time = formatTime(d.getHours(), d.getMinutes());
+    if (diff === 0) return `今天 ${time}`;
+    if (diff === -1) return `昨天 ${time}`;
+    if (diff === 1) return `明天 ${time}`;
+    return `${d.getMonth() + 1}/${d.getDate()} ${time}`;
+  }
+
+  function isPaused(schedule) {
+    return Number.isFinite(schedule.pausedUntil) && schedule.pausedUntil > Date.now();
+  }
+
+  function pauseDateLabel(ts) {
+    const d = new Date(ts);
+    return `${d.getMonth() + 1}月${d.getDate()}日`;
+  }
+
+  function upcomingSkipCount(schedule) {
+    const today = dateKeyFromDate(new Date());
+    return (Array.isArray(schedule.skipDates) ? schedule.skipDates : []).filter((key) => key >= today).length;
+  }
+
+  function progressPct(start, end, now) {
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return 0;
+    return clamp(((now - start) / (end - start)) * 100, 0, 100);
+  }
+
+  function totalToTimeInput(totalMinutes) {
+    const total = ((Math.round(totalMinutes) % 1440) + 1440) % 1440;
+    return `${pad2(Math.floor(total / 60))}:${pad2(total % 60)}`;
+  }
+
+  function parseTimeInput(value) {
+    const m = /^(\d{1,2}):(\d{2})/.exec(String(value || '').trim());
+    if (!m) return null;
+    const h = Number(m[1]);
+    const mi = Number(m[2]);
+    if (!Number.isInteger(h) || h < 0 || h > 23 || !Number.isInteger(mi) || mi < 0 || mi > 59) return null;
+    return h * 60 + mi;
+  }
+
+  function mondayKey(offsetDays = 0) {
+    const now = new Date();
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    d.setDate(d.getDate() - ((d.getDay() + 6) % 7) + offsetDays);
+    return dateKeyFromDate(d);
+  }
+
+  function mondayDayNumber(offsetDays = 0) {
+    const key = mondayKey(offsetDays);
+    const d = parseDateKey(key);
+    return Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000);
+  }
+
+  function localDateDayNumber(date) {
+    return Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000);
+  }
+
+  function repeatWeekIndex(repeat, date) {
+    const anchor = parseDateKey(repeat.anchor || '') || new Date(1970, 0, 5);
+    const anchorMonday = localDateDayNumber(anchor) - ((anchor.getDay() + 6) % 7);
+    const dateMonday = localDateDayNumber(date) - ((date.getDay() + 6) % 7);
+    return Math.floor((dateMonday - anchorMonday) / 7);
+  }
+
+  function endMinutesFromStart(hour, minute, durationMin) {
+    return (hour * 60 + minute + Math.round(durationMin)) % 1440;
+  }
+
+  function durationFromEndMinutes(hour, minute, endMinutes) {
+    const diff = (((endMinutes - (hour * 60 + minute)) % 1440) + 1440) % 1440;
+    return diff === 0 ? 1440 : diff;
+  }
+
+  function meetingRange(ev, nowTs = Date.now()) {
+    const start = new Date(ev.startAt);
+    const end = new Date(ev.endAt);
+    const sameDay = startOfDay(start).getTime() === startOfDay(end).getTime();
+    return `${formatSessionEnd(ev.startAt, nowTs)} – ${sameDay ? formatTime(end.getHours(), end.getMinutes()) : formatSessionEnd(ev.endAt, nowTs)}`;
   }
 
   function enabledCount(state) {
@@ -336,6 +469,8 @@
     interactiveAt: 0,
     audioPollTimer: null,
     heroKey: null,
+    overrideKind: 'off',
+    overrideDate: '',
   };
 
   function applyState(nextState) {
@@ -400,7 +535,7 @@
         }</span>
       </button>`;
 
-    $('#versionFoot').textContent = `v${state.version || '1.0.4'}`;
+    $('#versionFoot').textContent = `v${state.version || '1.1.0'}`;
   }
 
   /* ------------------------------------------------------------------ */
@@ -413,6 +548,8 @@
     const muted = audio.ok && audio.muted;
     const latest = getLatestSession(state);
     const next = getNextSchedule(state);
+    const focus = state.focus;
+    const awake = state.awakeSession;
     const now = Date.now();
 
     let title;
@@ -420,9 +557,21 @@
     if (offline) {
       title = '声音服务未连接';
       desc = '没有检测到可用的播放设备。日程仍会保留，设备恢复后即可继续使用。';
+    } else if (focus) {
+      const inFocus = focus.phase === 'focus';
+      title = inFocus ? '此刻，万籁俱寂' : '休息一下';
+      desc = `「专注循环」第 ${focus.cycle}/${focus.cycles} 轮${inFocus ? '专注' : '休息'} · ${formatSessionEnd(
+        focus.phaseEndAt,
+        now
+      )}${inFocus ? '进入休息' : '继续专注'}`;
     } else if (latest) {
       title = muted ? '此刻，万籁俱寂' : '声音已开启';
       desc = `「${esc(latest.label)}」进行中 · ${formatSessionEnd(latest.endAt, now)} 自动恢复`;
+    } else if (awake) {
+      title = '电脑保持唤醒';
+      desc = `「${esc(awake.label)}」保持唤醒至 ${formatSessionEnd(awake.endAt, now)}${
+        AFTER_ACTION_SHORT[awake.afterAction] || ''
+      } · 系统音量 ${audio.volume}%`;
     } else if (muted) {
       title = '此刻，万籁俱寂';
       desc = `系统已静音，所有播放都不会发出声音 · 音量 ${audio.volume}%`;
@@ -481,20 +630,225 @@
       </section>`;
   }
 
+  function renderQuickPanel(state) {
+    const now = Date.now();
+    const focus = state.focus;
+    const awake = state.awakeSession;
+    const sessions = (state.sessions || []).slice();
+    const latestSession = sessions.sort((a, b) => b.startedAt - a.startedAt)[0] || null;
+    const sessionsEnd = sessions.length ? Math.max(...sessions.map((s) => s.endAt)) : 0;
+    const sessionsStart = sessions.length ? Math.min(...sessions.map((s) => s.startedAt)) : 0;
+
+    let activeHtml = '';
+    if (focus) {
+      const inFocus = focus.phase === 'focus';
+      const pct = progressPct(focus.phaseStartedAt, focus.phaseEndAt, now);
+      const phaseHint = inFocus
+        ? `每轮专注 ${focus.focusMin} 分 · 休息 ${focus.breakMin} 分`
+        : `休息 ${focus.breakMin} 分钟，随后继续专注`;
+      activeHtml = `
+        <div class="active-box ${inFocus ? 'is-focus' : 'is-break'}" id="activeBox" data-kind="focus">
+          <div class="active-top">
+            <span class="active-kicker">${icon(inFocus ? 'zap' : 'coffee')}<span>${
+              inFocus ? '专注中' : '休息中'
+            } · 第 ${focus.cycle}/${focus.cycles} 轮</span></span>
+            <span class="active-end">${inFocus ? '至' : '休息至'} ${formatClockTime(focus.phaseEndAt)}</span>
+          </div>
+          <div class="active-main">
+            <span class="active-remaining" data-countdown="${focus.phaseEndAt}" data-prefix="">${formatCountdown(
+              focus.phaseEndAt,
+              now,
+              true
+            )}</span>
+            <span class="active-hint">${phaseHint}</span>
+          </div>
+          <div class="active-bar" aria-hidden="true"><span data-progress-start="${focus.phaseStartedAt}" data-progress-end="${
+            focus.phaseEndAt
+          }" style="width:${pct.toFixed(1)}%"></span></div>
+          <div class="active-actions">
+            ${
+              inFocus
+                ? `<button class="quick-btn primary" type="button" data-action="focus-extend" data-minutes="5">${icon(
+                    'plus'
+                  )}延长 5 分钟</button>`
+                : ''
+            }
+            <button class="quick-btn" type="button" data-action="focus-stop">${icon('x')}结束专注并恢复</button>
+          </div>
+        </div>`;
+    } else if (latestSession) {
+      const pct = progressPct(sessionsStart, sessionsEnd, now);
+      const extra = sessions.length > 1 ? ` · 另有 ${sessions.length - 1} 个会话` : '';
+      activeHtml = `
+        <div class="active-box" id="activeBox" data-kind="session">
+          <div class="active-top">
+            <span class="active-kicker">${icon('moon')}<span>${esc(latestSession.label)}${extra}</span></span>
+            <span class="active-end">${formatSessionEnd(sessionsEnd, now)} 自动恢复</span>
+          </div>
+          <div class="active-main">
+            <span class="active-remaining" data-countdown="${sessionsEnd}" data-prefix="">${formatCountdown(
+              sessionsEnd,
+              now,
+              true
+            )}</span>
+            <span class="active-hint">${latestSession.origin === 'quick' ? '快捷临时静音' : '带恢复的声音会话'} · 期间保持静音</span>
+          </div>
+          <div class="active-bar" aria-hidden="true"><span data-progress-start="${sessionsStart}" data-progress-end="${sessionsEnd}" style="width:${pct.toFixed(
+            1
+          )}%"></span></div>
+          <div class="active-actions">
+            <button class="quick-btn primary" type="button" data-action="session-extend" data-minutes="10">${icon(
+              'plus'
+            )}延长 10 分钟</button>
+            <button class="quick-btn" type="button" data-action="restore-all">${icon('volume2')}立即恢复声音</button>
+          </div>
+        </div>`;
+    } else if (awake) {
+      const pct = progressPct(awake.startedAt, awake.endAt, now);
+      activeHtml = `
+        <div class="active-box is-awake" id="activeBox" data-kind="awake">
+          <div class="active-top">
+            <span class="active-kicker">${icon('sun')}<span>保持唤醒 · ${esc(awake.label)}</span></span>
+            <span class="active-end">至 ${formatClockTime(awake.endAt)}${esc(AFTER_ACTION_SHORT[awake.afterAction] || '')}</span>
+          </div>
+          <div class="active-main">
+            <span class="active-remaining" data-countdown="${awake.endAt}" data-prefix="">${formatCountdown(awake.endAt, now, true)}</span>
+            <span class="active-hint">期间阻止电脑自动睡眠</span>
+          </div>
+          <div class="active-bar" aria-hidden="true"><span data-progress-start="${awake.startedAt}" data-progress-end="${
+            awake.endAt
+          }" style="width:${pct.toFixed(1)}%"></span></div>
+        </div>`;
+    }
+
+    const pendingParts = [];
+    if (awake && (focus || latestSession)) {
+      pendingParts.push(`保持唤醒至 ${formatClockTime(awake.endAt)}${esc(AFTER_ACTION_SHORT[awake.afterAction] || '')}`);
+    }
+    const timers = (state.timers || []).slice().sort((a, b) => a.runAt - b.runAt);
+    for (const timer of timers) pendingParts.push(`${formatClockTime(timer.runAt)} ${esc(timer.label)}`);
+    const pendingHtml = pendingParts.length
+      ? `<div class="quick-pending"><span class="pending-label">${icon('timer')}待执行</span><span class="pending-list">${pendingParts.join(
+          ' · '
+        )}</span>${
+          timers.length ? `<button class="qlink" type="button" data-action="cancel-timers">取消延迟</button>` : ''
+        }</div>`
+      : '';
+
+    const untilDate = new Date(now + 30 * 60000);
+    const untilDefault = totalToTimeInput(untilDate.getHours() * 60 + untilDate.getMinutes());
+    const events = ((state.ics && state.ics.events) || []).filter((ev) => ev.endAt > now + 60000).slice(0, 3);
+    const meetingsHtml = events.length
+      ? `<div class="meeting-list">${events
+          .map((ev) => {
+            const started = ev.startAt <= now;
+            return `<div class="meeting-row">
+              <div class="meeting-info">
+                <div class="meeting-title">${esc(ev.title)}${started ? '<span class="pill pill-active">进行中</span>' : ''}</div>
+                <div class="meeting-time">${esc(meetingRange(ev, now))}${ev.location ? ` · ${esc(ev.location)}` : ''}</div>
+              </div>
+              <button class="quick-btn primary small" type="button" data-action="meeting-join" data-end="${ev.endAt}" data-title="${esc(
+                ev.title
+              )}">${started ? '静音至结束' : '静音至会议结束'}</button>
+            </div>`;
+          })
+          .join('')}</div>`
+      : '';
+    const icsMeta = state.ics && state.ics.fileName
+      ? `<span class="meeting-source">${esc(state.ics.fileName)} · 未来 14 天 ${((state.ics.events || []).length)} 场</span>`
+      : '';
+
+    return `
+      <section class="quick-card" id="quickPanel" aria-label="快捷定时">
+        <div class="quick-head">
+          <div>
+            <div class="quick-title">快捷定时</div>
+            <div class="quick-sub">不用建日程，现在就开始；进行中的会话可延长或立即恢复</div>
+          </div>
+        </div>
+        ${activeHtml}
+        ${pendingHtml}
+        <div class="quick-row">
+          <span class="quick-row-label">临时静音</span>
+          <div class="quick-chips">
+            ${[15, 30, 60]
+              .map(
+                (m) =>
+                  `<button class="qchip" type="button" data-action="quick-mute" data-minutes="${m}">${icon('moon')}${m} 分钟</button>`
+              )
+              .join('')}
+            <span class="quick-until">
+              <input class="time-input" type="time" id="quickUntil" step="60" value="${untilDefault}" aria-label="静音到几点" />
+              <button class="qchip" type="button" data-action="quick-until">${icon('clock')}静音到</button>
+            </span>
+          </div>
+        </div>
+        <div class="quick-row">
+          <span class="quick-row-label">专注循环</span>
+          <div class="quick-chips">
+            ${FOCUS_PRESETS.map(
+              (p) =>
+                `<button class="qchip${focus ? ' is-dim' : ''}" type="button" data-action="focus-start" data-focus="${
+                  p.focusMin
+                }" data-break="${p.breakMin}" data-cycles="${p.cycles}" ${focus ? 'disabled' : ''}>${icon('zap')}${p.label}</button>`
+            ).join('')}
+          </div>
+        </div>
+        <div class="quick-row">
+          <span class="quick-row-label">延迟执行</span>
+          <div class="quick-chips">
+            <button class="qchip" type="button" data-action="quick-delay" data-delay="lock" data-minutes="30">${icon(
+              'lock'
+            )}30 分后锁屏</button>
+            <button class="qchip" type="button" data-action="quick-delay" data-delay="displayOff" data-minutes="30">${icon(
+              'monitorOff'
+            )}30 分后关屏</button>
+            <button class="qchip" type="button" data-action="quick-delay" data-delay="sleep" data-minutes="30">${icon(
+              'moon'
+            )}30 分后睡眠</button>
+          </div>
+        </div>
+        <div class="quick-meeting">
+          <div class="quick-meeting-head">
+            <span class="quick-row-label">${icon('users')}本地会议</span>
+            <span class="quick-meeting-actions">
+              ${icsMeta}
+              <button class="qlink" type="button" data-action="meeting-import">${icon('folder')}导入 .ics</button>
+              ${
+                state.ics && state.ics.events && state.ics.events.length
+                  ? '<button class="qlink" type="button" data-action="meeting-clear">清除</button>'
+                  : ''
+              }
+            </span>
+          </div>
+          ${
+            meetingsHtml ||
+            '<div class="meeting-empty">导入本地 .ics 日历文件（Outlook / Apple 日历导出），会议前 5 分钟提醒，并可一键静音至会议结束。只读取本地文件，不联网。</div>'
+          }
+        </div>
+      </section>`;
+  }
+
   function scheduleCardHtml(schedule, ctx) {
     const { isNext, isActive, now } = ctx;
     const meta = ACTION_META[schedule.action] || ACTION_META.mute;
     const restores = RESTORE_ACTIONS.has(schedule.action) && schedule.restore;
     const isOnce = schedule.repeat && schedule.repeat.type === 'once';
     const hasError = schedule.lastStatus === 'error';
+    const paused = isPaused(schedule);
+    const skipCount = upcomingSkipCount(schedule);
 
     const badges = [];
     if (isActive) badges.push('<span class="pill pill-active">进行中</span>');
+    if (paused) badges.push(`<span class="pill pill-paused">已暂停至 ${pauseDateLabel(schedule.pausedUntil)}</span>`);
+    else if (skipCount > 0 && schedule.enabled) badges.push(`<span class="pill pill-skip">已跳过 ${skipCount} 次</span>`);
     if (hasError) badges.push('<span class="pill pill-error">上次失败</span>');
     else if (!schedule.enabled && isOnce && schedule.lastStatus === 'done') {
       badges.push('<span class="pill pill-done">已完成</span>');
     } else if (!schedule.enabled && schedule.lastStatus === 'missed') {
       badges.push('<span class="pill pill-done">已错过</span>');
+    } else if (!schedule.enabled && schedule.lastStatus === 'skipped') {
+      badges.push('<span class="pill pill-done">已跳过</span>');
     }
 
     const metaParts = [
@@ -507,6 +861,14 @@
     let extraLine = '';
     if (hasError && schedule.lastError) {
       extraLine = `<span class="s-count is-error" title="${esc(schedule.lastError)}">上次失败：${esc(schedule.lastError)}</span>`;
+    } else if (paused) {
+      extraLine = `<span class="s-count">暂停中 · ${pauseDateLabel(schedule.pausedUntil)}结束后恢复执行${
+        typeof schedule.nextRunAt === 'number' ? ` · 之后还有 <span data-countdown="${schedule.nextRunAt}" data-prefix="">${formatCountdown(
+          schedule.nextRunAt,
+          now,
+          true
+        )}</span>` : ''
+      }</span>`;
     } else if (schedule.enabled && typeof schedule.nextRunAt === 'number') {
       const prefix = isNext ? '下一次 · ' : '';
       extraLine = `<span class="s-count" data-countdown="${schedule.nextRunAt}" data-prefix="${prefix}">${prefix}${formatCountdown(
@@ -514,6 +876,26 @@
         now,
         true
       )}</span>`;
+    }
+
+    let lastLine = '';
+    if (!hasError && schedule.lastStatus) {
+      const when = schedule.lastRunAt ? formatShortWhen(schedule.lastRunAt) : '';
+      let text;
+      switch (schedule.lastStatus) {
+        case 'done':
+          text = `上次执行：${when || '已执行'} · 成功`;
+          break;
+        case 'skipped':
+          text = `上次结果：${when || ''} 已跳过（过期或未执行）`;
+          break;
+        case 'missed':
+          text = `上次结果：${when || ''} 已错过（一次性日程过期）`;
+          break;
+        default:
+          text = '';
+      }
+      if (text) lastLine = `<span class="s-last">${esc(text)}</span>`;
     }
 
     return `
@@ -528,6 +910,7 @@
           </div>
           <div class="s-meta">${metaParts.join('<span class="sep"></span>')}</div>
           ${extraLine}
+          ${lastLine}
         </div>
         <button class="switch ${schedule.enabled ? 'on' : ''}" type="button" role="switch" aria-checked="${
           schedule.enabled
@@ -587,6 +970,7 @@
         <button class="add-btn" type="button" data-action="open-new" aria-label="新建日程" title="新建日程">${icon('plus')}</button>
       </div>
       ${renderHero(state)}
+      ${renderQuickPanel(state)}
       <div class="section-head">
         <h2 class="section-title">我的日程 <span class="count-badge">${count}</span></h2>
         ${
@@ -700,6 +1084,115 @@
     )}" data-action="toggle-setting" data-key="${key}"><span class="switch-knob"></span></button>`;
   }
 
+  function renderReportCard(state) {
+    const today = new Date();
+    const stats = state.stats || {};
+    const daysMap = stats.days || {};
+    const week = [];
+    for (let i = 6; i >= 0; i -= 1) {
+      const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+      const key = dateKeyFromDate(d);
+      const rec = daysMap[key] || { done: 0, catchUps: 0, skipped: 0, missed: 0, mutedMin: 0, focusMin: 0 };
+      week.push({
+        key,
+        label: `${d.getMonth() + 1}/${d.getDate()}`,
+        weekday: WEEKDAYS[d.getDay()].label,
+        done: rec.done,
+        catchUps: rec.catchUps,
+        skipped: rec.skipped,
+        missed: rec.missed,
+        mutedMin: rec.mutedMin,
+        focusMin: rec.focusMin,
+        quiet: rec.mutedMin + rec.focusMin,
+      });
+    }
+    const sum = (field) => week.reduce((acc, d) => acc + (d[field] || 0), 0);
+    const totalQuiet = sum('quiet');
+    const totalFocus = sum('focusMin');
+    const totalDone = sum('done');
+    const totalCatch = sum('catchUps');
+    const totalSkipped = sum('skipped') + sum('missed');
+    const maxQuiet = Math.max(30, ...week.map((d) => d.quiet));
+    const chart = week
+      .map((d) => {
+        const height = d.quiet > 0 ? Math.max(8, Math.round((d.quiet / maxQuiet) * 100)) : 0;
+        const hours = d.quiet > 0 ? `${Math.round((d.quiet / 60) * 10) / 10}h` : '';
+        return `<div class="report-col" title="${d.label} 周${d.weekday} · 安静 ${formatDuration(d.quiet)}">
+          <div class="report-bar-wrap"><span class="report-bar ${d.quiet > 0 ? 'has' : ''}" style="height:${height}%"></span></div>
+          <span class="report-day">${d.weekday}</span>
+          <span class="report-mins">${hours || '—'}</span>
+        </div>`;
+      })
+      .join('');
+    const top = Object.values(stats.bySchedule || {})
+      .filter((item) => item && item.done + item.skipped + item.missed + item.catchUps > 0)
+      .sort((a, b) => b.done + b.skipped + b.missed - (a.done + a.skipped + a.missed))
+      .slice(0, 3);
+    const schedHtml = top.length
+      ? top
+          .map(
+            (item) => `<div class="report-sched-row">
+              <span class="report-sched-name">${esc(item.name)}</span>
+              <span class="report-sched-meta">执行 ${item.done} · 跳过 ${item.skipped + item.missed} · 补执行 ${item.catchUps}</span>
+            </div>`
+          )
+          .join('')
+      : '<div class="report-empty">执行日程或开始专注后，这里会按天汇总安静时长与执行情况。</div>';
+
+    return `
+      <div class="group-label">时间报告 · 近 7 天</div>
+      <div class="group-card report-card" id="reportCard">
+        <div class="report-stats">
+          <div class="report-stat"><b>${formatDuration(totalQuiet)}</b><span>安静时长</span></div>
+          <div class="report-stat"><b>${formatDuration(totalFocus)}</b><span>专注时长</span></div>
+          <div class="report-stat"><b>${totalDone} 次</b><span>按时执行</span></div>
+          <div class="report-stat"><b>${totalCatch} / ${totalSkipped}</b><span>补执行 / 跳过</span></div>
+        </div>
+        <div class="report-chart" aria-label="近 7 天安静时长">${chart}</div>
+        <div class="report-sched">
+          <div class="report-sub">日程执行排行</div>
+          ${schedHtml}
+        </div>
+      </div>`;
+  }
+
+  function renderOverrideCard(state) {
+    const ov = state.workdayOverrides || { off: [], work: [] };
+    const rows = [
+      ...(ov.off || []).map((date) => ({ date, kind: 'off' })),
+      ...(ov.work || []).map((date) => ({ date, kind: 'work' })),
+    ].sort((a, b) => b.date.localeCompare(a.date));
+    const list = rows.length
+      ? `<div class="override-list">${rows
+          .map((row) => {
+            const d = parseDateKey(row.date);
+            return `<div class="override-row">
+              <span class="override-date">${d.getMonth() + 1}月${d.getDate()}日 ${WEEKDAY_FULL[d.getDay()]}</span>
+              <span class="pill ${row.kind === 'off' ? 'pill-off' : 'pill-work'}">${row.kind === 'off' ? '放假' : '补班'}</span>
+              <button class="override-remove" type="button" data-action="remove-override" data-date="${row.date}" aria-label="移除 ${row.date} 例外">${icon('x')}</button>
+            </div>`;
+          })
+          .join('')}</div>`
+      : '<div class="override-empty">还没有自定义例外。公司额外放假或调休补班时，在上面加一天即可。</div>';
+    const kind = app.overrideKind === 'work' ? 'work' : 'off';
+    return `
+      <div class="group-card override-card" id="overrideCard">
+        <div class="override-add">
+          <input class="date-input" type="date" id="overrideDate" value="${esc(app.overrideDate || '')}" aria-label="例外日期" />
+          <div class="segmented mini-seg" id="overrideKind" role="radiogroup" aria-label="例外类型">
+            <button class="seg-btn ${kind === 'off' ? 'is-selected' : ''}" type="button" role="radio" aria-checked="${
+              kind === 'off'
+            }" data-override-kind="off">放假</button>
+            <button class="seg-btn ${kind === 'work' ? 'is-selected' : ''}" type="button" role="radio" aria-checked="${
+              kind === 'work'
+            }" data-override-kind="work">补班</button>
+          </div>
+          <button class="mini-btn" type="button" data-action="add-override">添加</button>
+        </div>
+        ${list}
+      </div>`;
+  }
+
   function renderSettingsView() {
     const state = app.state;
     const settings = state.settings;
@@ -750,8 +1243,22 @@
             </div>
             ${switchHtml('notifications', settings.notifications, '到点时发送系统通知')}
           </div>
+          <div class="setting-row">
+            <span class="setting-icon si-blue">${icon('timer')}</span>
+            <div class="setting-main">
+              <div class="setting-title">开始 / 恢复前 5 分钟提醒</div>
+              <div class="setting-desc">日程即将开始、会话即将恢复或本地会议开始前提醒一次（需开启上方通知）。</div>
+            </div>
+            ${switchHtml('reminders', settings.reminders, '开始与恢复前 5 分钟提醒')}
+          </div>
         </div>
         <p class="group-caption">开机自启在安装版中生效；关闭驻留托盘后，关闭窗口会直接退出静刻，定时任务也会停止。</p>
+
+        ${renderReportCard(state)}
+
+        <div class="group-label">我的工作日例外</div>
+        ${renderOverrideCard(state)}
+        <p class="group-caption">只作用于「法定工作日」与「大小周」：放假日照常休息，补班日照常执行；每天、周末、自定义星期、隔周与轮班不受影响。</p>
 
         <div class="group-label">系统与声音</div>
         <div class="group-card">
@@ -794,7 +1301,7 @@
             <div class="about-name">静刻<span>Quietime</span></div>
             <div class="about-desc">按时，把世界调成静音。<br />本地运行 · 无需账户 · 不联网</div>
           </div>
-          <div class="about-ver">v${esc(state.version || '1.0.4')}</div>
+          <div class="about-ver">v${esc(state.version || '1.1.0')}</div>
         </div>
       </div>`;
   }
@@ -809,7 +1316,9 @@
     const audio = state.audio || { ok: false, muted: false, volume: 0 };
     const mode = !audio.ok ? 'offline' : audio.muted ? 'muted' : 'on';
     const latest = getLatestSession(state);
-    return `${mode}|${latest ? latest.id : ''}`;
+    const focus = state.focus;
+    const focusKey = focus ? `${focus.id}:${focus.phase}:${focus.cycle}:${focus.phaseEndAt}` : '';
+    return `${mode}|${latest ? latest.id : ''}|${focusKey}`;
   }
 
   function playHeroTransition(view, prevKey, nextKey) {
@@ -870,6 +1379,12 @@
       if (!Number.isFinite(target)) return;
       el.textContent = `${el.dataset.prefix || ''}${formatCountdown(target, now, true)}`;
     });
+    $$('[data-progress-start]').forEach((el) => {
+      const start = Number(el.dataset.progressStart);
+      const end = Number(el.dataset.progressEnd);
+      if (!Number.isFinite(start) || !Number.isFinite(end)) return;
+      el.style.width = `${progressPct(start, end, now).toFixed(1)}%`;
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -905,6 +1420,7 @@
         options.onAction();
       });
       el.appendChild(actionBtn);
+    el.classList.add('has-action');
     }
 
     root.appendChild(el);
@@ -972,7 +1488,7 @@
   }
 
   async function handleToggleSetting(key, button) {
-    if (!['launchAtLogin', 'closeToTray', 'notifications'].includes(key)) return;
+    if (!['launchAtLogin', 'closeToTray', 'notifications', 'reminders'].includes(key)) return;
     const nextValue = !app.state.settings[key];
     if (button) button.classList.add('is-busy');
     try {
@@ -1011,6 +1527,26 @@
     }
   }
 
+  async function performApi(call, button) {
+    if (button) button.disabled = true;
+    try {
+      const res = await call();
+      if (res && res.state) applyState(res.state);
+      if (!res || !res.ok) {
+        if (res && res.cancelled) return res;
+        showToast((res && res.error) || '操作失败，请稍后再试。', 'error');
+        return res;
+      }
+      if (res.message) showToast(res.message, 'success');
+      return res;
+    } catch (error) {
+      showToast('操作失败，请稍后再试。', 'error');
+      return null;
+    } finally {
+      if (button && button.isConnected) button.disabled = false;
+    }
+  }
+
   /* ------------------------------------------------------------------ */
   /* Editor sheet                                                        */
   /* ------------------------------------------------------------------ */
@@ -1031,11 +1567,24 @@
     let maxDateKey;
     let minDateKey = dateKeyFromDate(now);
     maxDateKey = shiftDateKey(minDateKey, 365);
+    const todayKey = dateKeyFromDate(now);
+    const repeatDefaults = {
+      biweeklyOnThisWeek: true,
+      bigsmallThisWeekBig: true,
+      cycleWork: 4,
+      cycleRest: 2,
+      cycleAnchor: todayKey,
+      monthlyNth: 1,
+      monthlyWeekday: 1,
+      monthlyWhich: 'first',
+      afterAction: 'none',
+      durationMode: 'length',
+    };
 
     if (schedule) {
       const repeat = schedule.repeat || { type: 'daily' };
       let onceDate = dateKeyFromDate(now);
-      let repeatType = ['once', 'daily', 'weekdays', 'weekends', 'custom'].includes(repeat.type) ? repeat.type : 'daily';
+      let repeatType = REPEAT_OPTIONS.some((option) => option.type === repeat.type) ? repeat.type : 'daily';
       if (repeatType === 'once' && repeat.date) {
         onceDate = repeat.date;
         // A completed one-time schedule may sit in the past; make it easy to reuse.
@@ -1047,7 +1596,9 @@
       }
       const duration = Number.isFinite(schedule.durationMin) ? schedule.durationMin : 30;
       const custom = splitDuration(duration);
+      const thisWeekOn = ((repeatWeekIndex(repeat, now) % 2) + 2) % 2 === 0;
       draft = {
+        ...repeatDefaults,
         id: schedule.id,
         isNew: false,
         name: schedule.name || '',
@@ -1057,7 +1608,16 @@
         minute: clamp(Math.round(schedule.minute), 0, 59),
         repeatType,
         onceDate,
-        days: new Set(repeatType === 'custom' ? repeat.days || [] : [1, 2, 3, 4, 5]),
+        days: new Set(repeatType === 'custom' || repeatType === 'biweekly' ? repeat.days || [] : [1, 2, 3, 4, 5]),
+        biweeklyOnThisWeek: repeatType === 'biweekly' ? thisWeekOn : true,
+        bigsmallThisWeekBig: repeatType === 'bigsmall' ? thisWeekOn : true,
+        cycleWork: repeatType === 'cycle' ? clamp(Math.round(Number(repeat.workDays) || 4), 1, 14) : 4,
+        cycleRest: repeatType === 'cycle' ? clamp(Math.round(Number(repeat.restDays) || 2), 1, 14) : 2,
+        cycleAnchor: repeatType === 'cycle' && parseDateKey(repeat.anchor) ? repeat.anchor : todayKey,
+        monthlyNth: repeatType === 'monthlyNth' && (repeat.nth === -1 || (Number.isInteger(repeat.nth) && repeat.nth >= 1 && repeat.nth <= 4)) ? repeat.nth : 1,
+        monthlyWeekday: repeatType === 'monthlyNth' && Number.isInteger(repeat.weekday) ? repeat.weekday : 1,
+        monthlyWhich: repeatType === 'monthlyWorkday' && repeat.which === 'last' ? 'last' : 'first',
+        afterAction: schedule.action === 'awake' && AFTER_ACTION_LABELS[schedule.afterAction] ? schedule.afterAction : 'none',
         restore: Boolean(schedule.restore),
         durationMin: duration,
         usingCustom: !DURATION_PRESETS.includes(duration),
@@ -1070,6 +1630,7 @@
       suggestion.setSeconds(0, 0);
       suggestion.setMinutes(Math.floor(suggestion.getMinutes() / 5) * 5);
       draft = {
+        ...repeatDefaults,
         id: null,
         isNew: true,
         name: '',
@@ -1090,6 +1651,7 @@
       if (draft.onceDate < minDateKey) draft.onceDate = minDateKey;
       if (draft.onceDate > maxDateKey) draft.onceDate = maxDateKey;
     }
+    draft.endMinutes = endMinutesFromStart(draft.hour, draft.minute, draft.durationMin);
 
     // Remove any closing sheet left over from a previous open.
     $$('.sheet-layer').forEach((node) => node.remove());
@@ -1116,16 +1678,36 @@
       repeatNote: $('#repeatNote', layer),
       onceDateRow: $('#onceDateRow', layer),
       weekdayRow: $('#weekdayRow', layer),
+      biweeklyRow: $('#biweeklyRow', layer),
+      biweeklyMode: $('#biweeklyMode', layer),
+      bigsmallRow: $('#bigsmallRow', layer),
+      bigsmallMode: $('#bigsmallMode', layer),
+      cycleRow: $('#cycleRow', layer),
+      cycleWorkVal: $('#cycleWorkVal', layer),
+      cycleRestVal: $('#cycleRestVal', layer),
+      cycleAnchor: $('#cycleAnchor', layer),
+      monthlyNthRow: $('#monthlyNthRow', layer),
+      monthlyNthSel: $('#monthlyNthSel', layer),
+      monthlyWeekdaySel: $('#monthlyWeekdaySel', layer),
+      monthlyWorkdayRow: $('#monthlyWorkdayRow', layer),
+      monthlyWhich: $('#monthlyWhich', layer),
       datePrev: $('#datePrev', layer),
       dateNext: $('#dateNext', layer),
       dateMain: $('#dateMain', layer),
       dateSub: $('#dateSub', layer),
       restoreCard: $('#restoreCard', layer),
+      restoreTitle: $('#restoreTitle', layer),
       restoreSwitch: $('#restoreSwitch', layer),
       restoreDesc: $('#restoreDesc', layer),
       durationBlock: $('#durationBlock', layer),
       durationCaption: $('#durationCaption', layer),
       durationChips: $('#durationChips', layer),
+      durationModeSeg: $('#durationModeSeg', layer),
+      endTimeRow: $('#endTimeRow', layer),
+      endTimeInput: $('#endTimeInput', layer),
+      endTimeHint: $('#endTimeHint', layer),
+      afterActionRow: $('#afterActionRow', layer),
+      afterActionSeg: $('#afterActionSeg', layer),
       customRow: $('#customRow', layer),
       stepHour: $('#stepHour', layer),
       stepMinute: $('#stepMinute', layer),
@@ -1148,9 +1730,11 @@
 
     initWheel(els.wheelHour, 24, draft.hour, (value) => {
       draft.hour = value;
+      if (draft.durationMode === 'end') syncDurationFromEnd();
     });
     initWheel(els.wheelMinute, 60, draft.minute, (value) => {
       draft.minute = value;
+      if (draft.durationMode === 'end') syncDurationFromEnd();
     });
 
     bindEditorEvents();
@@ -1233,7 +1817,7 @@
                 )}<span>法定节假日跳过 · 调休补班照常</span></span>
               </div>
               <div class="field-card repeat-card">
-                <div class="segmented" id="repeatSeg" role="radiogroup" aria-label="重复方式">
+                <div class="segmented repeat-grid" id="repeatSeg" role="radiogroup" aria-label="重复方式">
                   ${REPEAT_OPTIONS.map(
                     (option) =>
                       `<button class="seg-btn ${option.type === draft.repeatType ? 'is-selected' : ''}" type="button" role="radio"
@@ -1250,32 +1834,100 @@
                   </div>
                   <button class="date-step" type="button" id="dateNext" aria-label="后一天">${icon('chevronRight')}</button>
                 </div>
-                <div class="weekday-row ${draft.repeatType === 'custom' ? '' : 'is-hidden'}" id="weekdayRow">
+                <div class="weekday-row ${draft.repeatType === 'custom' || draft.repeatType === 'biweekly' ? '' : 'is-hidden'}" id="weekdayRow">
                   ${WEEKDAYS.map(
                     (day) =>
                       `<button class="day-btn ${draft.days.has(day.d) ? 'is-selected' : ''}" type="button" data-day="${day.d}"
                         aria-pressed="${draft.days.has(day.d)}" aria-label="周${day.label}">${day.label}</button>`
                   ).join('')}
                 </div>
+                <div class="repeat-extra ${draft.repeatType === 'biweekly' ? '' : 'is-hidden'}" id="biweeklyRow">
+                  <div class="segmented mini-seg" id="biweeklyMode" role="radiogroup" aria-label="隔周哪一周执行">
+                    <button class="seg-btn ${draft.biweeklyOnThisWeek ? 'is-selected' : ''}" type="button" data-biweekly="on" aria-checked="${
+                      draft.biweeklyOnThisWeek
+                    }" role="radio">本周执行</button>
+                    <button class="seg-btn ${!draft.biweeklyOnThisWeek ? 'is-selected' : ''}" type="button" data-biweekly="off" aria-checked="${
+                      !draft.biweeklyOnThisWeek
+                    }" role="radio">下周执行</button>
+                  </div>
+                  <div class="repeat-param-hint">之后隔一周执行一次；在上面选择执行的星期几。</div>
+                </div>
+                <div class="repeat-extra ${draft.repeatType === 'bigsmall' ? '' : 'is-hidden'}" id="bigsmallRow">
+                  <div class="segmented mini-seg" id="bigsmallMode" role="radiogroup" aria-label="本周大小周">
+                    <button class="seg-btn ${draft.bigsmallThisWeekBig ? 'is-selected' : ''}" type="button" data-bigsmall="big" aria-checked="${
+                      draft.bigsmallThisWeekBig
+                    }" role="radio">本周是大周</button>
+                    <button class="seg-btn ${!draft.bigsmallThisWeekBig ? 'is-selected' : ''}" type="button" data-bigsmall="small" aria-checked="${
+                      !draft.bigsmallThisWeekBig
+                    }" role="radio">本周是小周</button>
+                  </div>
+                  <div class="repeat-param-hint">周一至周五执行；大周的周六也执行，小周周六休息。</div>
+                </div>
+                <div class="repeat-extra ${draft.repeatType === 'cycle' ? '' : 'is-hidden'}" id="cycleRow">
+                  <div class="param-line">
+                    <span>连续工作</span>
+                    <button class="param-step" type="button" data-cycle="work" data-delta="-1" aria-label="减少工作天数">${icon('minus')}</button>
+                    <b id="cycleWorkVal">${draft.cycleWork} 天</b>
+                    <button class="param-step" type="button" data-cycle="work" data-delta="1" aria-label="增加工作天数">${icon('plus')}</button>
+                    <span>后休息</span>
+                    <button class="param-step" type="button" data-cycle="rest" data-delta="-1" aria-label="减少休息天数">${icon('minus')}</button>
+                    <b id="cycleRestVal">${draft.cycleRest} 天</b>
+                    <button class="param-step" type="button" data-cycle="rest" data-delta="1" aria-label="增加休息天数">${icon('plus')}</button>
+                  </div>
+                  <label class="param-line param-anchor"><span>从这一天开始算第 1 个工作日</span>
+                    <input class="date-input" type="date" id="cycleAnchor" value="${esc(draft.cycleAnchor)}" /></label>
+                </div>
+                <div class="repeat-extra ${draft.repeatType === 'monthlyNth' ? '' : 'is-hidden'}" id="monthlyNthRow">
+                  <div class="param-line">
+                    <span>每月</span>
+                    <select class="mini-select" id="monthlyNthSel" aria-label="每月第几个">
+                      <option value="1">第 1 个</option>
+                      <option value="2">第 2 个</option>
+                      <option value="3">第 3 个</option>
+                      <option value="4">第 4 个</option>
+                      <option value="-1">最后一个</option>
+                    </select>
+                    <select class="mini-select" id="monthlyWeekdaySel" aria-label="星期几">
+                      ${[0, 1, 2, 3, 4, 5, 6].map((d) => `<option value="${d}">${WEEKDAY_FULL[d]}</option>`).join('')}
+                    </select>
+                  </div>
+                </div>
+                <div class="repeat-extra ${draft.repeatType === 'monthlyWorkday' ? '' : 'is-hidden'}" id="monthlyWorkdayRow">
+                  <div class="segmented mini-seg" id="monthlyWhich" role="radiogroup" aria-label="每月第几个工作日">
+                    <button class="seg-btn ${draft.monthlyWhich === 'first' ? 'is-selected' : ''}" type="button" data-monthly-which="first" role="radio">每月第一个工作日</button>
+                    <button class="seg-btn ${draft.monthlyWhich === 'last' ? 'is-selected' : ''}" type="button" data-monthly-which="last" role="radio">每月最后一个工作日</button>
+                  </div>
+                </div>
               </div>
             </div>
 
-            <div class="field-card restore-card ${RESTORE_ACTIONS.has(draft.action) ? '' : 'is-hidden'}" id="restoreCard">
+            <div class="field-card restore-card ${RESTORE_ACTIONS.has(draft.action) || draft.action === 'awake' ? '' : 'is-hidden'}" id="restoreCard">
               <div class="restore-head">
                 <div class="restore-text">
-                  <div class="restore-title">结束后恢复原状</div>
+                  <div class="restore-title" id="restoreTitle">结束后恢复原状</div>
                   <div class="restore-desc" id="restoreDesc"></div>
                 </div>
-                <button class="switch ${draft.restore ? 'on' : ''}" type="button" id="restoreSwitch" role="switch"
+                <button class="switch ${draft.restore ? 'on' : ''} ${draft.action === 'awake' ? 'is-hidden' : ''}" type="button" id="restoreSwitch" role="switch"
                   aria-checked="${draft.restore}" aria-label="结束后恢复原状"><span class="switch-knob"></span></button>
               </div>
-              <div class="duration-block ${draft.restore ? '' : 'is-hidden'}" id="durationBlock">
-                <div class="duration-caption" id="durationCaption"></div>
+              <div class="duration-block" id="durationBlock">
+                <div class="duration-top">
+                  <div class="duration-caption" id="durationCaption"></div>
+                  <div class="segmented mini-seg duration-mode-seg" id="durationModeSeg" role="radiogroup" aria-label="填写方式">
+                    <button class="seg-btn ${draft.durationMode === 'length' ? 'is-selected' : ''}" type="button" data-duration-mode="length" role="radio">按时长</button>
+                    <button class="seg-btn ${draft.durationMode === 'end' ? 'is-selected' : ''}" type="button" data-duration-mode="end" role="radio">按结束时刻</button>
+                  </div>
+                </div>
                 <div class="chips" id="durationChips">
                   ${DURATION_PRESETS.map(
                     (m) => `<button class="chip" type="button" data-preset="${m}">${formatDuration(m)}</button>`
                   ).join('')}
                   <button class="chip" type="button" data-preset="custom">自定义</button>
+                </div>
+                <div class="endtime-row is-hidden" id="endTimeRow">
+                  <label class="endtime-label" for="endTimeInput">结束时刻</label>
+                  <input class="time-input" type="time" id="endTimeInput" step="60" />
+                  <span class="endtime-hint" id="endTimeHint"></span>
                 </div>
                 <div class="stepper-row ${draft.usingCustom ? '' : 'is-hidden'}" id="customRow">
                   <div class="stepper-box">
@@ -1287,6 +1939,17 @@
                     <button class="stepper-btn" type="button" data-step="minute" data-delta="-5" aria-label="减少五分钟">${icon('minus')}</button>
                     <span class="stepper-value" id="stepMinute"></span>
                     <button class="stepper-btn" type="button" data-step="minute" data-delta="5" aria-label="增加五分钟">${icon('plus')}</button>
+                  </div>
+                </div>
+                <div class="after-row ${draft.action === 'awake' ? '' : 'is-hidden'}" id="afterActionRow">
+                  <span class="after-label">结束后</span>
+                  <div class="segmented mini-seg after-seg" id="afterActionSeg" role="radiogroup" aria-label="保持唤醒结束后的动作">
+                    ${Object.keys(AFTER_ACTION_LABELS)
+                      .map(
+                        (key) =>
+                          `<button class="seg-btn ${draft.afterAction === key ? 'is-selected' : ''}" type="button" role="radio" data-after="${key}">${AFTER_ACTION_LABELS[key]}</button>`
+                      )
+                      .join('')}
                   </div>
                 </div>
               </div>
@@ -1607,6 +2270,81 @@
       updateRepeatUi();
     });
 
+    els.biweeklyMode.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-biweekly]');
+      if (!button) return;
+      editor.draft.biweeklyOnThisWeek = button.dataset.biweekly === 'on';
+      updateRepeatUi();
+    });
+
+    els.bigsmallMode.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-bigsmall]');
+      if (!button) return;
+      editor.draft.bigsmallThisWeekBig = button.dataset.bigsmall === 'big';
+      updateRepeatUi();
+    });
+
+    els.cycleRow.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-cycle]');
+      if (!button) return;
+      const delta = Number(button.dataset.delta) || 0;
+      if (button.dataset.cycle === 'work') editor.draft.cycleWork = clamp(editor.draft.cycleWork + delta, 1, 14);
+      else editor.draft.cycleRest = clamp(editor.draft.cycleRest + delta, 1, 14);
+      updateRepeatUi();
+    });
+    els.cycleAnchor.addEventListener('change', () => {
+      const value = els.cycleAnchor.value;
+      if (parseDateKey(value)) editor.draft.cycleAnchor = value;
+    });
+    els.monthlyNthSel.addEventListener('change', () => {
+      editor.draft.monthlyNth = Number(els.monthlyNthSel.value) === -1 ? -1 : clamp(Math.round(Number(els.monthlyNthSel.value) || 1), 1, 4);
+      updateRepeatUi();
+    });
+    els.monthlyWeekdaySel.addEventListener('change', () => {
+      editor.draft.monthlyWeekday = clamp(Math.round(Number(els.monthlyWeekdaySel.value) || 0), 0, 6);
+      updateRepeatUi();
+    });
+    els.monthlyWhich.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-monthly-which]');
+      if (!button) return;
+      editor.draft.monthlyWhich = button.dataset.monthlyWhich === 'last' ? 'last' : 'first';
+      updateRepeatUi();
+    });
+
+    els.afterActionSeg.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-after]');
+      if (!button) return;
+      editor.draft.afterAction = AFTER_ACTION_LABELS[button.dataset.after] ? button.dataset.after : 'none';
+      updateRestoreUi();
+    });
+
+    els.durationModeSeg.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-duration-mode]');
+      if (!button) return;
+      const mode = button.dataset.durationMode === 'end' ? 'end' : 'length';
+      if (mode === editor.draft.durationMode) return;
+      if (mode === 'end') {
+        const length = editor.draft.usingCustom
+          ? editor.draft.customHours * 60 + editor.draft.customMinutes
+          : editor.draft.durationMin;
+        editor.draft.endMinutes = endMinutesFromStart(editor.draft.hour, editor.draft.minute, length);
+      } else {
+        syncDurationFromEnd();
+      }
+      editor.draft.durationMode = mode;
+      updateRestoreUi();
+    });
+
+    const onEndTimeInput = () => {
+      const minutes = parseTimeInput(els.endTimeInput.value);
+      if (minutes === null) return;
+      editor.draft.endMinutes = minutes;
+      editor.draft.durationMode = 'end';
+      syncDurationFromEnd();
+    };
+    els.endTimeInput.addEventListener('input', onEndTimeInput);
+    els.endTimeInput.addEventListener('change', onEndTimeInput);
+
     els.datePrev.addEventListener('click', () => {
       editor.draft.onceDate = shiftDateKey(editor.draft.onceDate, -1);
       if (editor.draft.onceDate < editor.minDateKey) editor.draft.onceDate = editor.minDateKey;
@@ -1672,13 +2410,22 @@
     });
     els.volumeCard.classList.toggle('is-hidden', draft.action !== 'volume');
     const restorable = RESTORE_ACTIONS.has(draft.action);
-    els.restoreCard.classList.toggle('is-hidden', !restorable);
-    if (restorable) {
+    const isAwake = draft.action === 'awake';
+    els.restoreCard.classList.toggle('is-hidden', !(restorable || isAwake));
+    els.restoreSwitch.classList.toggle('is-hidden', !restorable);
+    els.afterActionRow.classList.toggle('is-hidden', !isAwake);
+    if (isAwake) {
+      els.restoreTitle.textContent = '保持唤醒时长';
+      els.restoreDesc.textContent = '期间阻止电脑自动睡眠（屏幕仍可关闭）；结束后执行下方选择的动作。';
+      els.durationCaption.textContent = '保持唤醒多久';
+    } else if (restorable) {
       const meta = ACTION_META[draft.action];
+      els.restoreTitle.textContent = '结束后恢复原状';
       els.restoreDesc.textContent = meta.restoreDesc;
       els.durationCaption.textContent = meta.durationCaption;
     }
     if (draft.action === 'volume') updateVolumeUi();
+    updateRestoreUi();
   }
 
   function updateRepeatUi() {
@@ -1689,13 +2436,39 @@
       button.classList.toggle('is-selected', selected);
       button.setAttribute('aria-checked', selected ? 'true' : 'false');
     });
+    const showDays = draft.repeatType === 'custom' || draft.repeatType === 'biweekly';
     els.onceDateRow.classList.toggle('is-hidden', draft.repeatType !== 'once');
-    els.weekdayRow.classList.toggle('is-hidden', draft.repeatType !== 'custom');
+    els.weekdayRow.classList.toggle('is-hidden', !showDays);
+    els.biweeklyRow.classList.toggle('is-hidden', draft.repeatType !== 'biweekly');
+    els.bigsmallRow.classList.toggle('is-hidden', draft.repeatType !== 'bigsmall');
+    els.cycleRow.classList.toggle('is-hidden', draft.repeatType !== 'cycle');
+    els.monthlyNthRow.classList.toggle('is-hidden', draft.repeatType !== 'monthlyNth');
+    els.monthlyWorkdayRow.classList.toggle('is-hidden', draft.repeatType !== 'monthlyWorkday');
     els.repeatNote.classList.toggle('is-hidden', draft.repeatType !== 'weekdays');
     $$('.day-btn', els.weekdayRow).forEach((button) => {
       const selected = draft.days.has(Number(button.dataset.day));
       button.classList.toggle('is-selected', selected);
       button.setAttribute('aria-pressed', selected ? 'true' : 'false');
+    });
+    $$('[data-biweekly]', els.biweeklyMode).forEach((button) => {
+      const selected = (button.dataset.biweekly === 'on') === Boolean(draft.biweeklyOnThisWeek);
+      button.classList.toggle('is-selected', selected);
+      button.setAttribute('aria-checked', selected ? 'true' : 'false');
+    });
+    $$('[data-bigsmall]', els.bigsmallMode).forEach((button) => {
+      const selected = (button.dataset.bigsmall === 'big') === Boolean(draft.bigsmallThisWeekBig);
+      button.classList.toggle('is-selected', selected);
+      button.setAttribute('aria-checked', selected ? 'true' : 'false');
+    });
+    els.cycleWorkVal.textContent = `${draft.cycleWork} 天`;
+    els.cycleRestVal.textContent = `${draft.cycleRest} 天`;
+    els.cycleAnchor.value = draft.cycleAnchor;
+    els.monthlyNthSel.value = String(draft.monthlyNth);
+    els.monthlyWeekdaySel.value = String(draft.monthlyWeekday);
+    $$('[data-monthly-which]', els.monthlyWhich).forEach((button) => {
+      const selected = button.dataset.monthlyWhich === draft.monthlyWhich;
+      button.classList.toggle('is-selected', selected);
+      button.setAttribute('aria-checked', selected ? 'true' : 'false');
     });
   }
 
@@ -1708,25 +2481,95 @@
     els.dateNext.disabled = draft.onceDate >= editor.maxDateKey;
   }
 
+  function syncDurationFromEnd() {
+    if (!editor) return;
+    const { draft } = editor;
+    const diff = durationFromEndMinutes(draft.hour, draft.minute, draft.endMinutes);
+    const clamped = clamp(diff, 5, 1440);
+    draft.durationMin = clamped;
+    draft.usingCustom = !DURATION_PRESETS.includes(clamped);
+    draft.customHours = Math.floor(clamped / 60);
+    draft.customMinutes = clamped % 60;
+    updateRestoreUi();
+  }
+
   function updateRestoreUi() {
     if (!editor) return;
     const { draft, els } = editor;
-    els.restoreSwitch.classList.toggle('on', draft.restore);
+    const restorable = RESTORE_ACTIONS.has(draft.action);
+    const isAwake = draft.action === 'awake';
+    const showDuration = isAwake || (restorable && Boolean(draft.restore));
+    const endMode = draft.durationMode === 'end';
+
+    els.restoreSwitch.classList.toggle('on', Boolean(draft.restore));
     els.restoreSwitch.setAttribute('aria-checked', draft.restore ? 'true' : 'false');
-    els.durationBlock.classList.toggle('is-hidden', !draft.restore);
+    els.restoreSwitch.classList.toggle('is-hidden', !restorable);
+    els.durationBlock.classList.toggle('is-hidden', !showDuration);
+
+    $$('.seg-btn', els.durationModeSeg).forEach((button) => {
+      const selected = (button.dataset.durationMode === 'end') === endMode;
+      button.classList.toggle('is-selected', selected);
+      button.setAttribute('aria-checked', selected ? 'true' : 'false');
+    });
+    $$('.seg-btn', els.afterActionSeg).forEach((button) => {
+      const selected = button.dataset.after === (draft.afterAction || 'none');
+      button.classList.toggle('is-selected', selected);
+      button.setAttribute('aria-checked', selected ? 'true' : 'false');
+    });
+    els.afterActionRow.classList.toggle('is-hidden', !isAwake);
+
+    const lengthMin = draft.usingCustom ? draft.customHours * 60 + draft.customMinutes : draft.durationMin;
+    if (!endMode && showDuration) {
+      draft.endMinutes = endMinutesFromStart(draft.hour, draft.minute, lengthMin);
+    }
+    const endTotal = endMode ? draft.endMinutes : endMinutesFromStart(draft.hour, draft.minute, lengthMin);
 
     $$('.chip', els.durationChips).forEach((chip) => {
       const value = chip.dataset.preset;
       let selected = false;
       if (value === 'custom') selected = draft.usingCustom;
       else selected = !draft.usingCustom && Number(value) === draft.durationMin;
-      chip.classList.toggle('is-selected', selected);
+      chip.classList.toggle('is-selected', Boolean(selected));
       chip.setAttribute('aria-pressed', selected ? 'true' : 'false');
     });
 
-    els.customRow.classList.toggle('is-hidden', !draft.usingCustom);
+    els.durationChips.classList.toggle('is-hidden', endMode || !showDuration);
+    els.endTimeRow.classList.toggle('is-hidden', !(endMode && showDuration));
+    els.customRow.classList.toggle('is-hidden', !(showDuration && !endMode && draft.usingCustom));
+
+    if (showDuration) {
+      const diff = durationFromEndMinutes(draft.hour, draft.minute, endTotal);
+      const crosses = (draft.hour * 60 + draft.minute + diff) >= 1440;
+      els.endTimeInput.value = totalToTimeInput(endTotal);
+      const endClock = `${crosses ? '次日 ' : ''}${formatTime(Math.floor(endTotal / 60), endTotal % 60)}`;
+      els.endTimeHint.textContent =
+        diff < 5 ? `${endClock} · 至少需要 5 分钟` : `${endClock} · 共 ${formatDuration(diff)}`;
+    }
+
     els.stepHour.textContent = `${draft.customHours} 小时`;
     els.stepMinute.textContent = `${draft.customMinutes} 分钟`;
+  }
+
+  function buildRepeatPayload(draft) {
+    const days = Array.from(draft.days).sort((a, b) => a - b);
+    switch (draft.repeatType) {
+      case 'once':
+        return { type: 'once', date: draft.onceDate };
+      case 'custom':
+        return { type: 'custom', days };
+      case 'biweekly':
+        return { type: 'biweekly', days, anchor: mondayKey(draft.biweeklyOnThisWeek ? 0 : 7) };
+      case 'bigsmall':
+        return { type: 'bigsmall', anchor: mondayKey(draft.bigsmallThisWeekBig ? 0 : -7) };
+      case 'cycle':
+        return { type: 'cycle', workDays: draft.cycleWork, restDays: draft.cycleRest, anchor: draft.cycleAnchor };
+      case 'monthlyNth':
+        return { type: 'monthlyNth', nth: draft.monthlyNth, weekday: draft.monthlyWeekday };
+      case 'monthlyWorkday':
+        return { type: 'monthlyWorkday', which: draft.monthlyWhich };
+      default:
+        return { type: draft.repeatType };
+    }
   }
 
   function adjustCustomDuration(part, delta) {
@@ -1804,18 +2647,27 @@
         return;
       }
     }
-    if (draft.repeatType === 'custom' && draft.days.size === 0) {
-      showToast('自定义重复至少要选择一天。', 'error');
+    if ((draft.repeatType === 'custom' || draft.repeatType === 'biweekly') && draft.days.size === 0) {
+      showToast(draft.repeatType === 'biweekly' ? '隔周重复至少要选择一天。' : '自定义重复至少要选择一天。', 'error');
+      return;
+    }
+    if (draft.repeatType === 'cycle' && !parseDateKey(draft.cycleAnchor)) {
+      showToast('请选择轮班周期的起始日期。', 'error');
       return;
     }
 
-    const durationMin = draft.usingCustom ? draft.customHours * 60 + draft.customMinutes : draft.durationMin;
-    const repeat =
-      draft.repeatType === 'once'
-        ? { type: 'once', date: draft.onceDate }
-        : draft.repeatType === 'custom'
-        ? { type: 'custom', days: Array.from(draft.days).sort((a, b) => a - b) }
-        : { type: draft.repeatType };
+    const usesDuration = draft.action === 'awake' || (RESTORE_ACTIONS.has(draft.action) && Boolean(draft.restore));
+    let durationMin = draft.usingCustom ? draft.customHours * 60 + draft.customMinutes : draft.durationMin;
+    if (usesDuration && draft.durationMode === 'end') {
+      const diff = durationFromEndMinutes(draft.hour, draft.minute, draft.endMinutes);
+      if (diff < 5) {
+        showToast('结束时刻需晚于开始时间至少 5 分钟。', 'error');
+        return;
+      }
+      durationMin = diff;
+    }
+    durationMin = clamp(Math.round(durationMin), 5, 1440);
+    const repeat = buildRepeatPayload(draft);
 
     const payload = {
       name: draft.name.trim() || '未命名日程',
@@ -1824,7 +2676,8 @@
       hour: draft.hour,
       minute: draft.minute,
       restore: RESTORE_ACTIONS.has(draft.action) ? Boolean(draft.restore) : false,
-      durationMin: clamp(durationMin, 5, 1435),
+      durationMin: usesDuration ? durationMin : 30,
+      afterAction: draft.action === 'awake' ? draft.afterAction || 'none' : 'none',
       repeat,
       enabled: draft.isNew ? true : draft.enabled,
     };
@@ -1955,6 +2808,13 @@
     if (!schedule) return;
     closeScheduleMenu(false);
     const isAudio = AUDIO_ACTIONS.has(schedule.action);
+    const nowMs = Date.now();
+    const nextTs = schedule.enabled && Number.isFinite(schedule.nextRunAt) ? schedule.nextRunAt : null;
+    const nextIsToday = Boolean(nextTs && dateKeyFromDate(new Date(nextTs)) === dateKeyFromDate(new Date(nowMs)));
+    const paused = isPaused(schedule);
+    const skipHint = nextTs
+      ? `<small>${new Date(nextTs).getMonth() + 1}/${new Date(nextTs).getDate()} ${formatClock(nextTs)}</small>`
+      : '';
     const layer = document.createElement('div');
     layer.className = 'ctx-layer';
     layer.innerHTML = `
@@ -1972,6 +2832,21 @@
           isAudio
             ? `<button class="ctx-item" type="button" role="menuitem" data-menu-action="run">${icon('play')}<span>立即试运行</span></button>`
             : ''
+        }
+        <button class="ctx-item" type="button" role="menuitem" data-menu-action="skip-next" ${
+          nextTs ? '' : 'disabled'
+        }>${icon('skipForward')}<span>跳过下一次${skipHint}</span></button>
+        ${
+          nextIsToday
+            ? `<button class="ctx-item" type="button" role="menuitem" data-menu-action="skip-today">${icon('skipForward')}<span>跳过今天这一次</span></button>`
+            : ''
+        }
+        ${
+          paused
+            ? `<button class="ctx-item" type="button" role="menuitem" data-menu-action="resume">${icon('play')}<span>恢复日程（暂停至 ${pauseDateLabel(
+                schedule.pausedUntil
+              )}）</span></button>`
+            : `<button class="ctx-item" type="button" role="menuitem" data-menu-action="pause">${icon('pause')}<span>暂停到…</span></button>`
         }
         <button class="ctx-item" type="button" role="menuitem" data-menu-action="toggle">${icon('power')}<span>${
           schedule.enabled ? '停用日程' : '启用日程'
@@ -2110,6 +2985,44 @@
       return;
     }
 
+    if (action === 'skip-next' || action === 'skip-today') {
+      closeScheduleMenu(false);
+      try {
+        const res = await api.skipSchedule(id, action === 'skip-next' ? 'next' : 'today');
+        if (!res || !res.ok) {
+          showToast((res && res.error) || '跳过失败。', 'error');
+          return;
+        }
+        applyState(res.state);
+        showToast(res.message || '已跳过这一次', 'success');
+      } catch (error) {
+        showToast('跳过失败。', 'error');
+      }
+      return;
+    }
+
+    if (action === 'pause') {
+      closeScheduleMenu(false);
+      openPauseDialog(schedule);
+      return;
+    }
+
+    if (action === 'resume') {
+      closeScheduleMenu(false);
+      try {
+        const res = await api.pauseSchedule(id, null);
+        if (!res || !res.ok) {
+          showToast((res && res.error) || '恢复日程失败。', 'error');
+          return;
+        }
+        applyState(res.state);
+        showToast(res.message || '已恢复日程', 'success');
+      } catch (error) {
+        showToast('恢复日程失败。', 'error');
+      }
+      return;
+    }
+
     if (action === 'toggle') {
       closeScheduleMenu(false);
       const nextEnabled = !schedule.enabled;
@@ -2151,6 +3064,7 @@
         minute: schedule.minute,
         restore: RESTORE_ACTIONS.has(schedule.action) ? Boolean(schedule.restore) : false,
         durationMin: schedule.durationMin,
+        afterAction: schedule.action === 'awake' ? schedule.afterAction || 'none' : 'none',
         repeat: schedule.repeat,
         enabled: schedule.enabled,
       };
@@ -2165,6 +3079,131 @@
       } catch (error) {
         showToast('复制日程失败。', 'error');
       }
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Pause-until dialog                                                  */
+  /* ------------------------------------------------------------------ */
+
+  let pauseDialog = null;
+
+  function closePauseDialog() {
+    if (!pauseDialog) return;
+    const closing = pauseDialog;
+    pauseDialog = null;
+    closing.layer.classList.add('is-closing');
+    setTimeout(() => closing.layer.remove(), 190);
+    if (closing.opener && closing.opener.isConnected) {
+      try {
+        closing.opener.focus({ preventScroll: true });
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  }
+
+  function openPauseDialog(schedule) {
+    closePauseDialog();
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const minKey = dateKeyFromDate(today);
+    const maxKey = dateKeyFromDate(new Date(today.getFullYear(), today.getMonth(), today.getDate() + 366));
+    const defaultKey = shiftDateKey(minKey, 1);
+    const layer = document.createElement('div');
+    layer.className = 'mini-layer';
+    layer.innerHTML = `
+      <section class="mini-dialog" role="dialog" aria-modal="true" aria-labelledby="pauseTitle">
+        <div class="mini-head">
+          <div>
+            <div class="mini-title" id="pauseTitle">暂停「${esc(schedule.name)}」</div>
+            <div class="mini-desc">暂停期间到点不执行、也不会在开机后补执行；结束所选日期后，从下一次执行时间自动恢复。</div>
+          </div>
+          <button class="mini-close" type="button" data-pause="cancel" aria-label="关闭">${icon('x')}</button>
+        </div>
+        <div class="mini-date-row">
+          <label class="mini-label" for="pauseDate">暂停到这一天结束（含当天）</label>
+          <input class="date-input" type="date" id="pauseDate" value="${defaultKey}" min="${minKey}" max="${maxKey}" />
+        </div>
+        <div class="mini-quick">
+          <button class="chip" type="button" data-pause-days="1">今天</button>
+          <button class="chip" type="button" data-pause-days="3">3 天</button>
+          <button class="chip" type="button" data-pause-days="7">7 天</button>
+          <button class="chip" type="button" data-pause-days="30">30 天</button>
+        </div>
+        <div class="mini-actions">
+          <button class="btn btn-secondary" type="button" data-pause="cancel">取消</button>
+          <button class="btn btn-primary" type="button" id="pauseConfirm">确认暂停</button>
+        </div>
+      </section>`;
+    document.body.appendChild(layer);
+    const dateInput = $('#pauseDate', layer);
+    pauseDialog = { schedule, layer, dateInput, opener: document.activeElement };
+    layer.addEventListener('pointerdown', (event) => {
+      if (event.target === layer) {
+        event.preventDefault();
+        closePauseDialog();
+      }
+    });
+    layer.addEventListener('click', (event) => {
+      const cancel = event.target.closest('[data-pause="cancel"]');
+      if (cancel) {
+        closePauseDialog();
+        return;
+      }
+      const quick = event.target.closest('[data-pause-days]');
+      if (quick) {
+        const days = clamp(Math.round(Number(quick.dataset.pauseDays) || 1), 1, 365);
+        dateInput.value = dateKeyFromDate(new Date(today.getFullYear(), today.getMonth(), today.getDate() + days - 1));
+      }
+    });
+    $('#pauseConfirm', layer).addEventListener('click', submitPauseDialog);
+    dateInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        submitPauseDialog();
+      }
+    });
+    requestAnimationFrame(() => {
+      if (pauseDialog && pauseDialog.layer === layer) dateInput.focus({ preventScroll: true });
+    });
+  }
+
+  async function submitPauseDialog() {
+    if (!pauseDialog) return;
+    const dialog = pauseDialog;
+    const key = dialog.dateInput.value;
+    const d = parseDateKey(key);
+    if (!key || !d) {
+      showToast('请选择暂停到的日期。', 'error');
+      return;
+    }
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    if (d.getTime() < todayStart.getTime()) {
+      showToast('不能选择已经过去的日期。', 'error');
+      return;
+    }
+    if (d.getTime() > todayStart.getTime() + 366 * 86400000) {
+      showToast('暂停时间不能超过一年。', 'error');
+      return;
+    }
+    const until = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime() - 1;
+    const btn = $('#pauseConfirm', dialog.layer);
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api.pauseSchedule(dialog.schedule.id, until);
+      if (!res || !res.ok) {
+        if (btn) btn.disabled = false;
+        showToast((res && res.error) || '暂停失败。', 'error');
+        return;
+      }
+      closePauseDialog();
+      applyState(res.state);
+      showToast(res.message || '已暂停日程', 'success');
+    } catch (error) {
+      if (btn) btn.disabled = false;
+      showToast('暂停失败。', 'error');
     }
   }
 
@@ -2220,7 +3259,22 @@
       openScheduleMenu(schedule, event.clientX, event.clientY, card);
     });
 
+    document.addEventListener('input', (event) => {
+      if (event.target && event.target.id === 'overrideDate') app.overrideDate = event.target.value;
+    });
+
     document.addEventListener('click', async (event) => {
+      const kindBtn = event.target.closest ? event.target.closest('[data-override-kind]') : null;
+      if (kindBtn) {
+        if (bootLocked()) return;
+        app.overrideKind = kindBtn.dataset.overrideKind === 'work' ? 'work' : 'off';
+        $$('#overrideKind .seg-btn').forEach((button) => {
+          const selected = button.dataset.overrideKind === app.overrideKind;
+          button.classList.toggle('is-selected', selected);
+          button.setAttribute('aria-checked', selected ? 'true' : 'false');
+        });
+        return;
+      }
       const el = event.target.closest('[data-action]');
       if (!el || el.disabled) return;
       // Swallow click-through from an installer "Finish" click or launcher
@@ -2233,6 +3287,87 @@
       const action = el.dataset.action;
 
       switch (action) {
+        case 'quick-mute':
+          await performApi(() => api.quickMute({ minutes: Number(el.dataset.minutes) }), el);
+          break;
+        case 'quick-until': {
+          const minutes = parseTimeInput($('#quickUntil') ? $('#quickUntil').value : '');
+          if (minutes === null) {
+            showToast('请选择有效的结束时刻。', 'error');
+            break;
+          }
+          const now = new Date();
+          const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Math.floor(minutes / 60), minutes % 60, 0, 0);
+          if (end.getTime() <= Date.now() + 5000) end.setDate(end.getDate() + 1);
+          await performApi(() => api.quickMute({ endAt: end.getTime(), label: '临时静音' }), el);
+          break;
+        }
+        case 'quick-delay':
+          await performApi(() => api.quickDelay({ action: el.dataset.delay, minutes: Number(el.dataset.minutes) || 30 }), el);
+          break;
+        case 'cancel-timers':
+          await performApi(() => api.cancelTimers(), el);
+          break;
+        case 'focus-start':
+          await performApi(
+            () =>
+              api.startFocus({
+                focusMin: Number(el.dataset.focus),
+                breakMin: Number(el.dataset.break),
+                cycles: Number(el.dataset.cycles),
+              }),
+            el
+          );
+          break;
+        case 'focus-extend':
+          await performApi(() => api.extendFocus(Number(el.dataset.minutes) || 5), el);
+          break;
+        case 'focus-stop':
+          await performApi(() => api.stopFocus(), el);
+          break;
+        case 'session-extend':
+          await performApi(() => api.extendSession(Number(el.dataset.minutes) || 10), el);
+          break;
+        case 'restore-all':
+          await performApi(() => api.restoreAll(), el);
+          break;
+        case 'meeting-join':
+          await performApi(
+            () => api.quickMute({ endAt: Number(el.dataset.end), label: '会议静音' }),
+            el
+          );
+          break;
+        case 'meeting-import': {
+          if (el.disabled) break;
+          el.disabled = true;
+          try {
+            const res = await api.importMeetings();
+            if (res && res.state) applyState(res.state);
+            if (res && res.ok) showToast(res.message || '已导入会议', 'success');
+            else if (!(res && res.cancelled)) showToast((res && res.error) || '导入会议失败。', 'error');
+          } catch (error) {
+            showToast('导入会议失败。', 'error');
+          } finally {
+            if (el.isConnected) el.disabled = false;
+          }
+          break;
+        }
+        case 'meeting-clear':
+          await performApi(() => api.clearMeetings(), el);
+          break;
+        case 'add-override': {
+          const date = $('#overrideDate') ? $('#overrideDate').value : '';
+          if (!date) {
+            showToast('请先选择例外日期。', 'error');
+            break;
+          }
+          const res = await performApi(() => api.setCalendarException({ date, kind: app.overrideKind }), el);
+          if (res && res.ok) app.overrideDate = '';
+          break;
+        }
+        case 'remove-override':
+          await performApi(() => api.setCalendarException({ date: el.dataset.date, kind: '' }), el);
+          break;
         case 'nav':
           switchTab(el.dataset.tab);
           break;
@@ -2274,6 +3409,11 @@
     document.addEventListener('keydown', (event) => {
       if (bootLocked() && (event.key === 'Enter' || event.key === ' ')) {
         event.preventDefault();
+        return;
+      }
+      if (event.key === 'Escape' && pauseDialog) {
+        event.preventDefault();
+        closePauseDialog();
         return;
       }
       if (event.key === 'Escape' && scheduleMenu) {

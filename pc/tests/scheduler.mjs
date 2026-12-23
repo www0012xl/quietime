@@ -158,4 +158,102 @@ const normalized = scheduler.normalizeScheduleInput({
 assert.equal(normalized.ok, true);
 assert.deepEqual(normalized.value.repeat, { type: 'weekdays' });
 
-console.log('PASS scheduler unit checks (statutory workdays 2026 & 2027, next/previous, other repeat modes)');
+/* ---------------- v1.1 repeat rules ---------------- */
+const atTime = (s, base) => scheduler.computeNextRun(s, base);
+const prevOf = (s, base) => scheduler.findPreviousOccurrence(s, base);
+
+// biweekly: on the anchor week and every other week
+const biweekly = { hour: 9, minute: 0, repeat: { type: 'biweekly', days: [1, 3], anchor: '2026-12-21' } };
+assert.equal(atTime(biweekly, dt(2026, 12, 22, 10)), at(dt(2026, 12, 23, 9)), 'biweekly next Wednesday in on-week');
+assert.equal(atTime(biweekly, dt(2026, 12, 23, 10)), at(dt(2027, 1, 4, 9)), 'biweekly skips the off-week to next on-week Monday');
+assert.equal(atTime(biweekly, dt(2027, 1, 4, 10)), at(dt(2027, 1, 6, 9)), 'biweekly Wednesday of next on-week');
+assert.equal(prevOf(biweekly, dt(2026, 12, 29, 10)), at(dt(2026, 12, 23, 9)), 'biweekly looks back across off-week');
+
+// bigsmall: Mon–Fri weekly, Saturday only in 大周
+const bigsmall = { hour: 9, minute: 0, repeat: { type: 'bigsmall', anchor: '2026-12-21' } };
+assert.equal(atTime(bigsmall, dt(2026, 12, 25, 10)), at(dt(2026, 12, 26, 9)), 'bigsmall works Saturday in 大周');
+assert.equal(atTime(bigsmall, dt(2026, 12, 26, 10)), at(dt(2026, 12, 28, 9)), 'after 大周 Saturday comes Monday');
+assert.equal(atTime(bigsmall, dt(2026, 12, 31, 10)), at(dt(2027, 1, 1, 9)), 'bigsmall weekday follows plain weekday (no statutory skip)');
+assert.equal(atTime(bigsmall, dt(2027, 1, 1, 10)), at(dt(2027, 1, 4, 9)), 'small-week Saturday off, then Monday Jan 4');
+assert.equal(scheduler.isAllowedRepeatDate({ type: 'bigsmall', anchor: '2026-12-28' }, dt(2026, 12, 26)), false, 'shifted anchor flips 大周/小周');
+assert.equal(scheduler.isAllowedRepeatDate({ type: 'bigsmall', anchor: '2026-12-28' }, dt(2027, 1, 2)), true, 'shifted anchor makes Jan 2 a 大周 Saturday');
+
+// custom workday exceptions: company holiday / makeup day
+scheduler.setWorkdayOverrides({ off: ['2026-12-26', '2026-10-08'], work: ['2027-01-02', '2026-10-01'] });
+assert.equal(atTime(bigsmall, dt(2026, 12, 25, 10)), at(dt(2026, 12, 28, 9)), 'company holiday turns 大周 Saturday off');
+assert.equal(atTime(bigsmall, dt(2027, 1, 1, 10)), at(dt(2027, 1, 2, 9)), 'company makeup Saturday works even in 小周');
+assert.equal(scheduler.isAllowedRepeatDate({ type: 'weekdays' }, dt(2026, 10, 8)), false, 'company holiday skips statutory workday');
+assert.equal(scheduler.isAllowedRepeatDate({ type: 'weekdays' }, dt(2026, 10, 1)), true, 'company makeup day works on statutory holiday');
+scheduler.setWorkdayOverrides(null);
+assert.equal(scheduler.isAllowedRepeatDate({ type: 'weekdays' }, dt(2026, 10, 8)), true, 'reset overrides restores statutory calendar');
+
+// cycle: work N days then rest M days from anchor
+const cycle = { hour: 9, minute: 0, repeat: { type: 'cycle', workDays: 2, restDays: 3, anchor: '2026-12-21' } };
+assert.equal(atTime(cycle, dt(2026, 12, 22, 10)), at(dt(2026, 12, 26, 9)), 'cycle skips 3 rest days to next work block');
+assert.equal(atTime(cycle, dt(2026, 12, 23, 8)), at(dt(2026, 12, 26, 9)), 'cycle rest day rolls forward');
+assert.equal(atTime(cycle, dt(2026, 12, 26, 10)), at(dt(2026, 12, 27, 9)), 'cycle second work day');
+assert.equal(atTime(cycle, dt(2026, 12, 27, 10)), at(dt(2026, 12, 31, 9)), 'cycle wraps to next work block');
+assert.equal(prevOf(cycle, dt(2026, 12, 25, 10)), at(dt(2026, 12, 22, 9)), 'cycle previous looks back across rest days');
+
+// monthlyNth: second Monday / last Friday
+const secondMon = { hour: 9, minute: 0, repeat: { type: 'monthlyNth', nth: 2, weekday: 1 } };
+assert.equal(atTime(secondMon, dt(2027, 1, 1, 10)), at(dt(2027, 1, 11, 9)), 'second Monday of Jan 2027');
+assert.equal(atTime(secondMon, dt(2027, 1, 11, 10)), at(dt(2027, 2, 8, 9)), 'second Monday of Feb 2027');
+const lastFri = { hour: 9, minute: 0, repeat: { type: 'monthlyNth', nth: -1, weekday: 5 } };
+assert.equal(scheduler.isAllowedRepeatDate(lastFri.repeat, dt(2027, 1, 29)), true, 'last Friday Jan 29 2027');
+assert.equal(scheduler.isAllowedRepeatDate(lastFri.repeat, dt(2027, 1, 22)), false, 'earlier Friday is not the last');
+assert.equal(atTime(lastFri, dt(2027, 1, 29, 10)), at(dt(2027, 2, 26, 9)), 'last Friday of Feb 2027');
+
+// monthlyWorkday: first / last workday of each month
+const firstWd = { hour: 9, minute: 0, repeat: { type: 'monthlyWorkday', which: 'first' } };
+const lastWd = { hour: 9, minute: 0, repeat: { type: 'monthlyWorkday', which: 'last' } };
+assert.equal(scheduler.isAllowedRepeatDate(firstWd.repeat, dt(2026, 10, 8)), true, 'first workday after National Day is Oct 8');
+assert.equal(scheduler.isAllowedRepeatDate(firstWd.repeat, dt(2026, 10, 1)), false, 'Oct 1 holiday is not a workday');
+assert.equal(scheduler.isAllowedRepeatDate(lastWd.repeat, dt(2026, 10, 30)), true, 'last workday of Oct 2026 is Oct 30');
+assert.equal(scheduler.isAllowedRepeatDate(lastWd.repeat, dt(2026, 10, 31)), false, 'Oct 31 Saturday is not a workday');
+assert.equal(atTime(firstWd, dt(2027, 1, 1, 10)), at(dt(2027, 1, 4, 9)), 'first workday of Jan 2027 after Jan 1–3 holiday');
+assert.equal(atTime(lastWd, dt(2027, 1, 29, 10)), at(dt(2027, 1, 31, 9)), 'last workday of Jan 2027 is the Sunday Jan 31 makeup day');
+assert.equal(atTime(lastWd, dt(2027, 1, 31, 10)), at(dt(2027, 2, 26, 9)), 'after Jan 31 makeup comes last workday of Feb 2027 after Spring Festival');
+scheduler.setWorkdayOverrides({ off: ['2026-10-08'], work: ['2026-10-01'] });
+assert.equal(scheduler.isAllowedRepeatDate(firstWd.repeat, dt(2026, 10, 1)), true, 'company override can make Oct 1 first workday');
+assert.equal(scheduler.isAllowedRepeatDate(firstWd.repeat, dt(2026, 10, 8)), false, 'company holiday removes Oct 8 from first workday');
+scheduler.setWorkdayOverrides(null);
+
+// skipDates & pausedUntil
+const dailyAt9 = { hour: 9, minute: 0, repeat: { type: 'daily' } };
+const skipped = { ...dailyAt9, skipDates: ['2026-12-23'] };
+assert.equal(atTime(skipped, dt(2026, 12, 23, 8)), at(dt(2026, 12, 24, 9)), 'skipped date is not the next run');
+assert.equal(prevOf(skipped, dt(2026, 12, 23, 10)), at(dt(2026, 12, 22, 9)), 'previous occurrence ignores skipped date');
+const paused = { ...dailyAt9, pausedUntil: at(dt(2026, 12, 26, 0)) };
+assert.equal(atTime(paused, dt(2026, 12, 23, 8)), at(dt(2026, 12, 26, 9)), 'pause blocks occurrences before pausedUntil');
+assert.equal(prevOf(paused, dt(2026, 12, 23, 10)), null, 'nothing handled while paused');
+assert.equal(prevOf(paused, dt(2026, 12, 26, 10)), at(dt(2026, 12, 26, 9)), 'after pause the normal occurrence applies');
+const longPause = { ...dailyAt9, pausedUntil: at(dt(2027, 2, 20, 0)) };
+assert.equal(atTime(longPause, dt(2026, 12, 23, 8)), at(dt(2027, 2, 20, 9)), '60-day pause jumps beyond the normal search horizon');
+const oncePaused = { hour: 9, minute: 0, repeat: { type: 'once', date: '2026-12-23' }, pausedUntil: at(dt(2026, 12, 24, 0)) };
+assert.equal(atTime(oncePaused, dt(2026, 12, 23, 8)), null, 'pausing past a one-time date leaves no future run');
+
+// labels for new repeat types
+assert.equal(scheduler.shortRepeatLabel({ repeat: biweekly.repeat }), '隔周一、三');
+assert.equal(scheduler.shortRepeatLabel({ repeat: { type: 'bigsmall' } }), '大小周');
+assert.equal(scheduler.shortRepeatLabel({ repeat: { type: 'cycle', workDays: 2, restDays: 3 } }), '上2休3');
+assert.equal(scheduler.shortRepeatLabel({ repeat: { type: 'monthlyNth', nth: 2, weekday: 1 } }), '每月第2个周一');
+assert.equal(scheduler.shortRepeatLabel({ repeat: { type: 'monthlyNth', nth: -1, weekday: 5 } }), '每月末周五');
+assert.equal(scheduler.shortRepeatLabel({ repeat: { type: 'monthlyWorkday', which: 'last' } }), '每月末工作日');
+
+// normalize new repeat inputs + awake action
+const normBi = scheduler.normalizeScheduleInput({ name: '隔周', action: 'mute', hour: 9, minute: 0, restore: true, durationMin: 30, repeat: { type: 'biweekly', days: [1, 3], anchor: '2026-12-21' } });
+assert.equal(normBi.ok, true);
+assert.deepEqual(normBi.value.repeat, { type: 'biweekly', days: [1, 3], anchor: '2026-12-21' });
+const normCycleBad = scheduler.normalizeScheduleInput({ name: '轮班', action: 'mute', hour: 9, minute: 0, repeat: { type: 'cycle', workDays: 0, restDays: 3 } });
+assert.equal(normCycleBad.ok, false, 'cycle rejects 0 work days');
+const normAwake = scheduler.normalizeScheduleInput({ name: '夜间下载', action: 'awake', hour: 23, minute: 0, durationMin: 180, afterAction: 'sleep', repeat: { type: 'daily' } });
+assert.equal(normAwake.ok, true, JSON.stringify(normAwake));
+assert.equal(normAwake.value.afterAction, 'sleep');
+assert.equal(normAwake.value.durationMin, 180);
+assert.equal(normAwake.value.restore, false);
+const normAwakeBad = scheduler.normalizeScheduleInput({ name: 'x', action: 'awake', hour: 23, minute: 0, durationMin: 180, afterAction: 'shutdown', repeat: { type: 'daily' } });
+assert.equal(normAwakeBad.ok, false, 'rejects unsupported follow-up action');
+assert.equal(scheduler.ACTIONS.awake.timed, true);
+
+console.log('PASS scheduler unit checks (statutory workdays 2026 & 2027, next/previous, other repeat modes, v1.1 repeats, skip/pause, awake)');
