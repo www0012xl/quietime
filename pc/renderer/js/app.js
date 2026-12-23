@@ -335,10 +335,20 @@
     sheet: null,
     interactiveAt: 0,
     audioPollTimer: null,
+    heroKey: null,
   };
 
   function applyState(nextState) {
     if (!nextState) return;
+    // The main process both broadcasts state and returns it from IPC; skipping
+    // an identical snapshot avoids double renders (and preserves transitions).
+    if (app.state) {
+      try {
+        if (JSON.stringify(app.state) === JSON.stringify(nextState)) return;
+      } catch (error) {
+        /* fall through and render */
+      }
+    }
     app.state = nextState;
     render();
   }
@@ -390,7 +400,7 @@
         }</span>
       </button>`;
 
-    $('#versionFoot').textContent = `v${state.version || '1.0.1'}`;
+    $('#versionFoot').textContent = `v${state.version || '1.0.2'}`;
   }
 
   /* ------------------------------------------------------------------ */
@@ -442,6 +452,7 @@
 
     return `
       <section class="${heroClass}" aria-label="当前声音状态">
+        <span class="hero-tone" aria-hidden="true"></span>
         <div class="hero-main">
           <div class="hero-copy">
             <div class="hero-kicker"><span class="pulse-dot"></span>此刻 · 此电脑</div>
@@ -456,6 +467,8 @@
           </div>
           <div class="hero-art" aria-hidden="true">
             <span class="halo"></span>
+            <span class="hero-pulse"></span>
+            <span class="hero-pulse d2"></span>
             <span class="ring ring-2"></span>
             <span class="ring ring-1"></span>
             <div class="orb">${orbInner}</div>
@@ -506,7 +519,7 @@
     return `
       <div class="schedule-card ${schedule.enabled ? '' : 'is-off'}" role="button" tabindex="0" data-action="open-edit" data-id="${esc(
         schedule.id
-      )}" aria-label="编辑日程：${esc(schedule.name)}">
+      )}" aria-label="编辑日程：${esc(schedule.name)}" aria-haspopup="menu" title="点击编辑，右键更多操作">
         <span class="tile ${meta.tile}">${icon(meta.icon)}</span>
         <div class="s-body">
           <div class="s-title-row">
@@ -781,7 +794,7 @@
             <div class="about-name">静刻<span>Quietime</span></div>
             <div class="about-desc">按时，把世界调成静音。<br />本地运行 · 无需账户 · 不联网</div>
           </div>
-          <div class="about-ver">v${esc(state.version || '1.0.1')}</div>
+          <div class="about-ver">v${esc(state.version || '1.0.2')}</div>
         </div>
       </div>`;
   }
@@ -792,11 +805,38 @@
     settings: renderSettingsView,
   };
 
+  function heroVisualKey(state) {
+    const audio = state.audio || { ok: false, muted: false, volume: 0 };
+    const mode = !audio.ok ? 'offline' : audio.muted ? 'muted' : 'on';
+    const latest = getLatestSession(state);
+    return `${mode}|${latest ? latest.id : ''}`;
+  }
+
+  function playHeroTransition(view, prevKey, nextKey) {
+    const hero = $('.hero', view);
+    if (!hero) return;
+    const [prevMode, prevSession] = String(prevKey).split('|');
+    const [nextMode, nextSession] = String(nextKey).split('|');
+    hero.classList.add('hero-anim');
+    if (prevMode !== nextMode) {
+      hero.classList.add(`from-${prevMode}`);
+    }
+    if (nextMode === 'on') hero.classList.add('to-on');
+    // Let every entrance / pulse animation finish, then drop the helper
+    // classes so hover transforms and idle styling return to normal.
+    setTimeout(() => {
+      if (!hero.isConnected) return;
+      hero.classList.remove('hero-anim', 'from-on', 'from-muted', 'from-offline', 'to-on');
+    }, 1160);
+  }
+
   function render() {
     if (!app.state) return;
     const state = app.state;
     if (!['schedules', 'templates', 'settings'].includes(app.tab)) app.tab = 'schedules';
+    closeScheduleMenu();
 
+    const prevHeroKey = app.heroKey;
     renderChrome();
     for (const key of Object.keys(VIEW_RENDERERS)) {
       const el = $(`#view-${key}`);
@@ -807,6 +847,11 @@
     const keepScroll = main.scrollTop;
     active.innerHTML = VIEW_RENDERERS[app.tab](state);
     main.scrollTop = keepScroll;
+    const nextHeroKey = heroVisualKey(state);
+    app.heroKey = nextHeroKey;
+    if (app.tab === 'schedules' && prevHeroKey && prevHeroKey !== nextHeroKey) {
+      playHeroTransition(active, prevHeroKey, nextHeroKey);
+    }
     tickCountdowns();
   }
 
@@ -1167,7 +1212,7 @@
             <div class="field-block">
               <div class="fld-head">
                 <span class="field-label">开始时间</span>
-                <span class="field-hint">24 小时制 · 滚动选择</span>
+                <span class="field-hint">24 小时制 · 拖动或滚轮</span>
               </div>
               <div class="field-card time-card">
                 <div class="wheel-stage">
@@ -1272,9 +1317,17 @@
     }
     const items = $$('.wheel-item', column);
     let current = clamp(initial, 0, count - 1);
+    let logical = current;
     let lastNotified = current;
     let raf = null;
     let settleTimer = null;
+    let settleEndTimer = null;
+    let settling = false;
+    let drag = null;
+    let suppressClick = false;
+    let suppressTimer = null;
+    const maxTop = () => (count - 1) * WHEEL_ITEM_HEIGHT;
+    const indexAt = (top) => clamp(Math.round(top / WHEEL_ITEM_HEIGHT), 0, count - 1);
 
     const paint = (index) => {
       items.forEach((item, i) => {
@@ -1284,61 +1337,214 @@
       });
     };
 
-    const apply = (index, smooth, notify = true) => {
-      const clamped = clamp(index, 0, count - 1);
-      current = clamped;
-      paint(clamped);
-      column.scrollTo({ top: clamped * WHEEL_ITEM_HEIGHT, behavior: smooth ? 'smooth' : 'auto' });
-      if (notify) {
-        lastNotified = clamped;
-        onChange(clamped);
+    const commitLogical = (index) => {
+      const idx = clamp(index, 0, count - 1);
+      logical = idx;
+      column.dataset.value = String(idx);
+      if (idx !== lastNotified) {
+        lastNotified = idx;
+        onChange(idx);
+      }
+    };
+
+    const finishSettling = () => {
+      clearTimeout(settleEndTimer);
+      settleEndTimer = null;
+      settling = false;
+    };
+
+    const markSettling = () => {
+      settling = true;
+      clearTimeout(settleEndTimer);
+      settleEndTimer = setTimeout(finishSettling, 520);
+    };
+
+    const scrollToIndex = (index, smooth) => {
+      const idx = clamp(index, 0, count - 1);
+      current = idx;
+      paint(idx);
+      commitLogical(idx);
+      const top = idx * WHEEL_ITEM_HEIGHT;
+      if (smooth) {
+        markSettling();
+        column.scrollTo({ top, behavior: 'smooth' });
+      } else {
+        finishSettling();
+        column.scrollTop = top;
       }
     };
 
     // Position before first paint; `behavior: auto` avoids an opening animation.
     column.scrollTop = current * WHEEL_ITEM_HEIGHT;
+    column.dataset.value = String(current);
     paint(current);
 
     column.addEventListener('scroll', () => {
       if (raf) cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
-        const index = clamp(Math.round(column.scrollTop / WHEEL_ITEM_HEIGHT), 0, count - 1);
-        if (index !== current) {
-          current = index;
-          paint(index);
+        raf = null;
+        if (settling) return; // programmatic glide: keep the committed row highlighted
+        const top = column.scrollTop;
+        if (drag) {
+          const idx = indexAt(top);
+          if (idx !== current) {
+            current = idx;
+            paint(idx);
+          }
+          commitLogical(idx);
+          return;
         }
+        const idx = indexAt(top);
+        if (idx !== current) {
+          current = idx;
+          paint(idx);
+        }
+        commitLogical(idx);
       });
+      if (drag || settling) return;
       clearTimeout(settleTimer);
       settleTimer = setTimeout(() => {
-        const index = clamp(Math.round(column.scrollTop / WHEEL_ITEM_HEIGHT), 0, count - 1);
-        const targetTop = index * WHEEL_ITEM_HEIGHT;
+        if (drag || settling) return;
+        const idx = indexAt(column.scrollTop);
+        const targetTop = idx * WHEEL_ITEM_HEIGHT;
+        current = idx;
+        paint(idx);
+        commitLogical(idx);
         if (Math.abs(column.scrollTop - targetTop) > 0.5) {
+          markSettling();
           column.scrollTo({ top: targetTop, behavior: 'smooth' });
-        }
-        if (index !== lastNotified) {
-          lastNotified = index;
-          onChange(index);
         }
       }, 120);
     });
 
+    column.addEventListener('scrollend', finishSettling);
+
+    // Mouse / touch dragging with a little fling inertia.
+    column.addEventListener('pointerdown', (event) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      if (drag) return;
+      clearTimeout(settleTimer);
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = null;
+      }
+      const wasSettling = settling;
+      finishSettling();
+      const startTop = column.scrollTop;
+      if (wasSettling) {
+        // Interrupted a glide mid-flight: adopt the row under the pointer so
+        // the drag continues smoothly from what is actually visible.
+        const idx = indexAt(startTop);
+        current = idx;
+        paint(idx);
+        commitLogical(idx);
+      }
+      drag = {
+        id: event.pointerId,
+        startY: event.clientY,
+        startTop,
+        lastY: event.clientY,
+        lastT: performance.now(),
+        velocity: 0,
+        moved: false,
+      };
+      try {
+        column.setPointerCapture(event.pointerId);
+      } catch (error) {
+        /* synthetic pointers (tests) may not support capture */
+      }
+    });
+
+    column.addEventListener('pointermove', (event) => {
+      if (!drag || event.pointerId !== drag.id) return;
+      const dy = event.clientY - drag.startY;
+      if (!drag.moved) {
+        if (Math.abs(dy) < 3) return;
+        drag.moved = true;
+        column.classList.add('is-dragging');
+      }
+      event.preventDefault();
+      const top = clamp(drag.startTop - dy, 0, maxTop());
+      column.scrollTop = top;
+      const now = performance.now();
+      const dt = now - drag.lastT;
+      if (dt > 0) {
+        const instantVelocity = (event.clientY - drag.lastY) / dt; // px per ms, downward positive
+        drag.velocity = drag.velocity * 0.6 + instantVelocity * 0.4;
+        drag.lastY = event.clientY;
+        drag.lastT = now;
+      }
+      const idx = indexAt(top);
+      if (idx !== current) {
+        current = idx;
+        paint(idx);
+      }
+      commitLogical(idx);
+    });
+
+    const endDrag = (event) => {
+      if (!drag || event.pointerId !== drag.id) return;
+      const finished = drag;
+      drag = null;
+      try {
+        column.releasePointerCapture(event.pointerId);
+      } catch (error) {
+        /* already released */
+      }
+      column.classList.remove('is-dragging');
+      if (!finished.moved) {
+        // A plain click: let the click handler select the clicked row. If a
+        // glide was interrupted, fall back to the nearest visible row.
+        const idx = indexAt(column.scrollTop);
+        if (idx !== logical) scrollToIndex(idx, true);
+        return;
+      }
+      suppressClick = true;
+      clearTimeout(suppressTimer);
+      suppressTimer = setTimeout(() => {
+        suppressClick = false;
+      }, 80);
+      const fresh = performance.now() - finished.lastT < 90;
+      const velocity = fresh ? finished.velocity : 0;
+      const projected = column.scrollTop - velocity * 120;
+      scrollToIndex(Math.round(projected / WHEEL_ITEM_HEIGHT), true);
+    };
+
+    column.addEventListener('pointerup', endDrag);
+    column.addEventListener('pointercancel', endDrag);
+    column.addEventListener('lostpointercapture', (event) => {
+      if (drag && event.pointerId === drag.id) endDrag(event);
+    });
+    column.addEventListener('dragstart', (event) => event.preventDefault());
+
+    column.addEventListener('wheel', () => {
+      clearTimeout(settleTimer);
+      if (settling) finishSettling();
+    }, { passive: true });
+
     column.addEventListener('click', (event) => {
+      if (suppressClick) {
+        event.preventDefault();
+        event.stopPropagation();
+        suppressClick = false;
+        return;
+      }
       const item = event.target.closest('.wheel-item');
       if (!item) return;
       const index = Number(item.dataset.value);
       if (!Number.isFinite(index)) return;
-      apply(index, true, true);
-    });
+      scrollToIndex(index, true);
+    }, true);
 
     column.addEventListener('keydown', (event) => {
       if (!['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) return;
       event.preventDefault();
-      let index = current;
+      let index = logical;
       if (event.key === 'ArrowUp' || event.key === 'PageUp') index -= 1;
       if (event.key === 'ArrowDown' || event.key === 'PageDown') index += 1;
       if (event.key === 'Home') index = 0;
       if (event.key === 'End') index = count - 1;
-      apply(index, true, true);
+      scrollToIndex(index, true);
     });
   }
 
@@ -1571,11 +1777,15 @@
     if (!editor || editor.saving || editor.closing) return;
     const { draft, els } = editor;
 
-    // The wheel may still be settling; trust its final scroll position over the debounce.
-    const hourFromWheel = clamp(Math.round(els.wheelHour.scrollTop / WHEEL_ITEM_HEIGHT), 0, 23);
-    const minuteFromWheel = clamp(Math.round(els.wheelMinute.scrollTop / WHEEL_ITEM_HEIGHT), 0, 59);
-    draft.hour = hourFromWheel;
-    draft.minute = minuteFromWheel;
+    // The wheel may still be settling after a drag or flick; trust the logical
+    // value it committed (falling back to scroll position for safety).
+    const wheelValue = (el, max) => {
+      const committed = Number(el.dataset.value);
+      if (Number.isInteger(committed)) return clamp(committed, 0, max);
+      return clamp(Math.round(el.scrollTop / WHEEL_ITEM_HEIGHT), 0, max);
+    };
+    draft.hour = wheelValue(els.wheelHour, 23);
+    draft.minute = wheelValue(els.wheelMinute, 59);
 
     if (draft.repeatType === 'once') {
       const date = parseDateKey(draft.onceDate);
@@ -1703,6 +1913,253 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Schedule context menu (right-click)                                 */
+  /* ------------------------------------------------------------------ */
+
+  let scheduleMenu = null;
+  let suppressOutsideClick = false;
+
+  function closeScheduleMenu(animate = true) {
+    if (!scheduleMenu) return;
+    const closing = scheduleMenu;
+    scheduleMenu = null;
+    clearTimeout(closing.disarmTimer);
+    const { layer } = closing;
+    const focusInside = layer.contains(document.activeElement);
+    if (!animate) {
+      layer.remove();
+    } else {
+      layer.classList.add('is-closing');
+      setTimeout(() => layer.remove(), 150);
+    }
+    if (focusInside && closing.opener && closing.opener.isConnected) {
+      const opener = closing.opener;
+      try {
+        opener.focus({ preventScroll: true });
+      } catch (error) {
+        /* ignore */
+      }
+    }
+  }
+
+  function openScheduleMenu(schedule, x, y, opener) {
+    if (!schedule) return;
+    closeScheduleMenu(false);
+    const isAudio = AUDIO_ACTIONS.has(schedule.action);
+    const layer = document.createElement('div');
+    layer.className = 'ctx-layer';
+    layer.innerHTML = `
+      <div class="ctx-menu" role="menu" aria-label="日程操作">
+        <div class="ctx-head">
+          <span class="ctx-name" title="${esc(schedule.name)}">${esc(schedule.name)}</span>
+          <span class="ctx-meta">${schedule.enabled ? '' : '已停用 · '}${esc(shortRepeatLabel(schedule))} · ${formatTime(
+            schedule.hour,
+            schedule.minute
+          )} · ${esc(actionSummary(schedule))}</span>
+        </div>
+        <div class="ctx-sep"></div>
+        <button class="ctx-item" type="button" role="menuitem" data-menu-action="edit">${icon('edit')}<span>编辑日程</span></button>
+        ${
+          isAudio
+            ? `<button class="ctx-item" type="button" role="menuitem" data-menu-action="run">${icon('play')}<span>立即试运行</span></button>`
+            : ''
+        }
+        <button class="ctx-item" type="button" role="menuitem" data-menu-action="toggle">${icon('power')}<span>${
+          schedule.enabled ? '停用日程' : '启用日程'
+        }</span></button>
+        <button class="ctx-item" type="button" role="menuitem" data-menu-action="duplicate">${icon('copy')}<span>复制日程</span></button>
+        <div class="ctx-sep"></div>
+        <button class="ctx-item danger" type="button" role="menuitem" data-menu-action="delete">${icon(
+          'trash'
+        )}<span class="ctx-delete-label">删除日程</span></button>
+      </div>`;
+    document.body.appendChild(layer);
+    const menu = $('.ctx-menu', layer);
+
+    // offsetWidth/Height ignore the opening scale transform, so clamping is exact.
+    const menuW = menu.offsetWidth;
+    const menuH = menu.offsetHeight;
+    const margin = 8;
+    let left = x;
+    let top = y;
+    if (left + menuW > window.innerWidth - margin) left = Math.max(margin, x - menuW);
+    if (left > window.innerWidth - margin - menuW) left = Math.max(margin, window.innerWidth - margin - menuW);
+    if (top + menuH > window.innerHeight - margin) top = Math.max(margin, window.innerHeight - margin - menuH);
+    if (top < margin) top = margin;
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+    const originX = clamp(x - left, 0, menuW);
+    const originY = clamp(y - top, 0, menuH);
+    menu.style.transformOrigin = `${Math.round(originX)}px ${Math.round(originY)}px`;
+
+    layer.addEventListener('pointerdown', (event) => {
+      if (event.target !== layer || event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      suppressOutsideClick = true;
+      setTimeout(() => {
+        suppressOutsideClick = false;
+      }, 350);
+      closeScheduleMenu();
+    });
+    layer.addEventListener('contextmenu', (event) => {
+      event.preventDefault();
+      closeScheduleMenu();
+    });
+    menu.addEventListener('click', (event) => {
+      const item = event.target.closest('[data-menu-action]');
+      if (!item) return;
+      handleScheduleMenuAction(item.dataset.menuAction, schedule.id, item);
+    });
+    menu.addEventListener('keydown', (event) => {
+      const items = $$('.ctx-item:not(:disabled)', menu);
+      if (!items.length) return;
+      const index = items.indexOf(document.activeElement);
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        items[(index + 1) % items.length].focus();
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        items[(index - 1 + items.length) % items.length].focus();
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        items[0].focus();
+      } else if (event.key === 'End') {
+        event.preventDefault();
+        items[items.length - 1].focus();
+      } else if (event.key === 'Tab') {
+        event.preventDefault();
+        closeScheduleMenu();
+      }
+    });
+
+    scheduleMenu = { layer, menu, scheduleId: schedule.id, opener, armed: false, disarmTimer: null };
+    const firstItem = $('.ctx-item', menu);
+    if (firstItem) firstItem.focus({ preventScroll: true });
+  }
+
+  async function handleScheduleMenuAction(action, id, item) {
+    if (!scheduleMenu) return;
+    const schedule = app.state && app.state.schedules.find((s) => s.id === id);
+    if (!schedule) {
+      closeScheduleMenu(false);
+      showToast('这条日程已经不存在了。', 'error');
+      return;
+    }
+
+    if (action === 'delete') {
+      if (!scheduleMenu.armed) {
+        const menuState = scheduleMenu;
+        menuState.armed = true;
+        item.classList.add('is-armed');
+        const label = $('.ctx-delete-label', item);
+        if (label) label.textContent = '再点一次，确认删除';
+        clearTimeout(menuState.disarmTimer);
+        menuState.disarmTimer = setTimeout(() => {
+          if (scheduleMenu !== menuState) return;
+          menuState.armed = false;
+          item.classList.remove('is-armed');
+          if (label) label.textContent = '删除日程';
+        }, 3200);
+        return;
+      }
+      closeScheduleMenu(false);
+      try {
+        const res = await api.deleteSchedule(id);
+        if (!res || !res.ok) {
+          showToast((res && res.error) || '删除失败。', 'error');
+          return;
+        }
+        applyState(res.state);
+        showToast('已删除日程', 'success');
+      } catch (error) {
+        showToast('删除失败。', 'error');
+      }
+      return;
+    }
+
+    if (action === 'edit') {
+      closeScheduleMenu(false);
+      openEditor(schedule);
+      return;
+    }
+
+    if (action === 'run') {
+      closeScheduleMenu(false);
+      if (!AUDIO_ACTIONS.has(schedule.action)) return;
+      try {
+        const res = await api.runScheduleNow(id);
+        if (!res || !res.ok) {
+          showToast((res && res.error) || '试运行失败。', 'error');
+          return;
+        }
+        applyState(res.state);
+        showToast(res.message || '已执行一次。', 'success');
+      } catch (error) {
+        showToast('试运行失败。', 'error');
+      }
+      return;
+    }
+
+    if (action === 'toggle') {
+      closeScheduleMenu(false);
+      const nextEnabled = !schedule.enabled;
+      if (app.busyToggle.has(id)) return;
+      app.busyToggle.add(id);
+      try {
+        const res = await api.toggleSchedule(id, nextEnabled);
+        if (!res || !res.ok) {
+          showToast((res && res.error) || '更新日程失败。', 'error');
+          return;
+        }
+        applyState(res.state);
+        showToast(nextEnabled ? `已启用「${schedule.name}」` : `已停用「${schedule.name}」`, 'success');
+      } catch (error) {
+        showToast('更新日程失败。', 'error');
+      } finally {
+        app.busyToggle.delete(id);
+      }
+      return;
+    }
+
+    if (action === 'duplicate') {
+      closeScheduleMenu(false);
+      if (schedule.repeat && schedule.repeat.type === 'once') {
+        const day = parseDateKey(schedule.repeat.date);
+        const at = new Date(day.getFullYear(), day.getMonth(), day.getDate(), schedule.hour, schedule.minute, 0, 0).getTime();
+        if (at <= Date.now()) {
+          showToast('这条一次性日程的时间已经过去，请先编辑再复制。', 'error');
+          return;
+        }
+      }
+      const suffix = ' 副本';
+      const copyName = `${String(schedule.name).slice(0, 24 - suffix.length)}${suffix}`;
+      const payload = {
+        name: copyName,
+        action: schedule.action,
+        volume: schedule.volume,
+        hour: schedule.hour,
+        minute: schedule.minute,
+        restore: RESTORE_ACTIONS.has(schedule.action) ? Boolean(schedule.restore) : false,
+        durationMin: schedule.durationMin,
+        repeat: schedule.repeat,
+        enabled: schedule.enabled,
+      };
+      try {
+        const res = await api.createSchedule(payload);
+        if (!res || !res.ok) {
+          showToast((res && res.error) || '复制日程失败。', 'error');
+          return;
+        }
+        applyState(res.state);
+        showToast(`已创建「${copyName}」`, 'success');
+      } catch (error) {
+        showToast('复制日程失败。', 'error');
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Window controls + global listeners                                  */
   /* ------------------------------------------------------------------ */
 
@@ -1737,6 +2194,23 @@
   }
 
   function bindGlobalEvents() {
+    document.addEventListener('click', (event) => {
+      if (!suppressOutsideClick) return;
+      suppressOutsideClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+    }, true);
+
+    document.addEventListener('contextmenu', (event) => {
+      if (editor || bootLocked()) return;
+      const card = event.target && event.target.closest ? event.target.closest('#view-schedules .schedule-card') : null;
+      if (!card) return;
+      const schedule = app.state && app.state.schedules.find((s) => s.id === card.dataset.id);
+      if (!schedule) return;
+      event.preventDefault();
+      openScheduleMenu(schedule, event.clientX, event.clientY, card);
+    });
+
     document.addEventListener('click', async (event) => {
       const el = event.target.closest('[data-action]');
       if (!el || el.disabled) return;
@@ -1793,6 +2267,11 @@
         event.preventDefault();
         return;
       }
+      if (event.key === 'Escape' && scheduleMenu) {
+        event.preventDefault();
+        closeScheduleMenu();
+        return;
+      }
       if (event.key === 'Escape' && editor) {
         event.preventDefault();
         closeEditor();
@@ -1802,6 +2281,21 @@
         if (event.target.classList.contains('schedule-card')) {
           event.preventDefault();
           event.target.click();
+        }
+      }
+      if (event.target && event.target.classList && event.target.classList.contains('schedule-card')) {
+        if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+          event.preventDefault();
+          const schedule = app.state && app.state.schedules.find((s) => s.id === event.target.dataset.id);
+          if (schedule) {
+            const rect = event.target.getBoundingClientRect();
+            openScheduleMenu(
+              schedule,
+              rect.left + Math.min(rect.width - 24, 180),
+              rect.top + Math.min(rect.height - 10, 46),
+              event.target
+            );
+          }
         }
       }
     });
@@ -1828,7 +2322,11 @@
       api.refreshAudio().catch(() => {});
       startAudioPolling();
     });
-    window.addEventListener('blur', stopAudioPolling);
+    window.addEventListener('blur', () => {
+      stopAudioPolling();
+      closeScheduleMenu();
+    });
+    window.addEventListener('resize', () => closeScheduleMenu(false));
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         stopAudioPolling();

@@ -46,8 +46,13 @@ let win = null;
 let pageErrors = [];
 
 function freshProfile(name) {
-  const dir = path.join(profilesRoot, name);
-  fs.rmSync(dir, { recursive: true, force: true });
+  let dir = path.join(profilesRoot, name);
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch (error) {
+    // Some sandbox guards refuse bulk deletion; fall back to a fresh sibling.
+    dir = path.join(profilesRoot, `${name}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  }
   fs.mkdirSync(dir, { recursive: true });
   profileDir = dir;
   dataFile = path.join(dir, 'quietime-data.json');
@@ -98,6 +103,17 @@ async function setWheel(id, value) {
     { id, value }
   );
   await win.waitForTimeout(280);
+}
+function cardByName(name) {
+  const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return win.locator('.schedule-card').filter({ has: win.locator('.s-name', { hasText: new RegExp(`^${escaped}$`) }) });
+}
+async function openCardMenu(name) {
+  const box = await cardByName(name).boundingBox();
+  assert.ok(box, `schedule card not found: ${name}`);
+  await win.mouse.click(box.x + 260, box.y + box.height / 2, { button: 'right' });
+  await win.waitForSelector('.ctx-menu', { timeout: 3000 });
+  await win.waitForTimeout(160);
 }
 async function waitAudio(predicate, timeout = 7000) {
   const started = Date.now();
@@ -199,7 +215,7 @@ try {
     assert.equal(dom.sheetOpen, false, 'no editor/new-schedule sheet may open on launch');
     assert.equal(dom.emptyVisible, true);
     assert.equal(dom.heroTitle, initial.muted ? '此刻，万籁俱寂' : '声音已开启');
-    assert.equal(facts.version, '1.0.1');
+    assert.equal(facts.version, '1.0.2');
     // Default size must be clearly smaller than the full work area: 1080×720-ish with visible margins.
     const { bounds, workArea } = facts;
     assert.ok(bounds.width <= 1088 && bounds.width >= 1060, `unexpected default width ${bounds.width}`);
@@ -214,8 +230,24 @@ try {
     logStep(`home only (no sheet), window ${bounds.width}×${bounds.height} centered at (${bounds.x}, ${bounds.y}), empty page ${dom.scrollHeight}/${dom.clientHeight}`);
   });
 
-  await test('hero mute button controls real Windows audio and back', async () => {
+  await test('hero mute button controls real Windows audio and plays a state-swap animation', async () => {
     await win.click('.hero [data-action="hero-mute"]');
+    await win.waitForSelector('.hero.hero-anim', { timeout: 3000 });
+    const anim = await win.evaluate(() => {
+      const hero = document.querySelector('.hero');
+      return {
+        cls: hero.className,
+        tone: getComputedStyle(hero.querySelector('.hero-tone')).animationName,
+        orb: getComputedStyle(hero.querySelector('.orb')).animationName,
+        copy: getComputedStyle(hero.querySelector('.hero-copy')).animationName,
+        button: getComputedStyle(hero.querySelector('.hero-actions .btn-light')).animationName,
+      };
+    });
+    assert.ok(anim.cls.includes('hero-anim'), 'hero should enter its transition state');
+    assert.equal(anim.tone, 'heroToneOut', 'old hero colour should cross-fade out');
+    assert.equal(anim.orb, 'orbPop', 'orb should pop on state change');
+    assert.equal(anim.copy, 'heroCopyIn', 'copy should slide in');
+    assert.equal(anim.button, 'heroBtnPop', 'primary action should pop');
     const toggled = await waitAudio((s) => s.muted === !initial.muted);
     await win.waitForFunction(
       (expected) => document.querySelector('.hero')?.classList.contains('is-muted') === expected,
@@ -223,14 +255,42 @@ try {
       { timeout: 5000 }
     );
     assert.equal(toggled.muted, !initial.muted);
+    await win.waitForFunction(
+      () => {
+        if (document.querySelector('.hero.hero-anim')) return false;
+        return !document.getAnimations().some((a) => {
+          if (a.playState !== 'running') return false;
+          const target = a.effect && a.effect.target;
+          return Boolean(target && target.closest && target.closest('.hero'));
+        });
+      },
+      null,
+      { timeout: 4000 }
+    );
+    const lingering = await win.evaluate(() =>
+      document.getAnimations().filter((a) => {
+        if (a.playState !== 'running') return false;
+        const target = a.effect && a.effect.target;
+        return Boolean(target && target.closest && target.closest('.hero'));
+      }).map((a) => ({
+        name: a.animationName || a.transitionProperty,
+        cls: a.effect && a.effect.target ? String(a.effect.target.className) : '',
+        timing: a.effect ? JSON.stringify(a.effect.getTiming()) : '',
+      }))
+    );
+    assert.equal(lingering.length, 0, 'hero transition must clean up and leave no running animation: ' + JSON.stringify(lingering));
+
     await win.click('.hero [data-action="hero-mute"]');
+    await win.waitForSelector('.hero.hero-anim', { timeout: 3000 });
     await waitAudio((s) => s.muted === initial.muted);
     await win.waitForFunction(
       (expected) => document.querySelector('.hero')?.classList.contains('is-muted') === expected,
       initial.muted,
       { timeout: 5000 }
     );
-    logStep('muted → unmuted → muted through the hero button, verified with quietime-helper.exe');
+    await win.waitForFunction(() => !document.querySelector('.hero.hero-anim'), null, { timeout: 3000 });
+    await win.waitForTimeout(220);
+    logStep('muted → unmuted → muted via hero button; tone cross-fade + orb/copy/button animations play and clean up');
   });
   await close();
 
@@ -569,6 +629,263 @@ try {
     await win.screenshot({ path: path.join(shotsDir, 'e2e-window-resized.png') });
     logStep(`remembered ${saved.width}×${saved.height}, relaunched centered at (${bounds.x}, ${bounds.y})`);
   });
+
+  /* ---------------- profile: gestures (time wheel drag + context menu) ---------------- */
+  freshProfile('gestures');
+  await launch();
+
+  await test('time wheel can be dragged with the mouse, snaps, and saves the dragged time', async () => {
+    await win.click('#view-schedules .add-btn');
+    await win.waitForSelector('.sheet-layer');
+    await win.waitForTimeout(500);
+    const start = await win.evaluate(() => ({
+      hour: Number(document.getElementById('wheelHour').dataset.value),
+      minute: Number(document.getElementById('wheelMinute').dataset.value),
+    }));
+    assert.ok(Number.isInteger(start.hour) && Number.isInteger(start.minute), 'wheel should expose its committed value');
+
+    // Drag the hour column two rows (88px). Direction is chosen so it never clamps.
+    const hourUp = start.hour <= 11;
+    const hbox = await win.locator('#wheelHour').boundingBox();
+    const hx = hbox.x + hbox.width / 2;
+    const hy = hbox.y + hbox.height / 2;
+    await win.mouse.move(hx, hy);
+    await win.mouse.down();
+    for (let i = 1; i <= 10; i += 1) {
+      await win.mouse.move(hx, hy + (hourUp ? -1 : 1) * (88 * i) / 10);
+      await win.waitForTimeout(18);
+    }
+    const draggingClass = await win.evaluate(() => document.getElementById('wheelHour').classList.contains('is-dragging'));
+    assert.equal(draggingClass, true, 'wheel should show dragging state');
+    await win.waitForTimeout(130); // pause so there is no fling inertia
+    await win.mouse.up();
+    await win.waitForTimeout(560);
+
+    const expectedHour = hourUp ? start.hour + 2 : start.hour - 2;
+    const draggedHour = await win.evaluate(() => {
+      const col = document.getElementById('wheelHour');
+      return {
+        hour: Number(col.dataset.value),
+        top: col.scrollTop,
+        dragging: col.classList.contains('is-dragging'),
+        active: document.querySelector('#wheelHour .wheel-item.is-active')?.dataset.value,
+      };
+    });
+    assert.equal(draggedHour.hour, expectedHour, `hour drag should move two rows (${start.hour} -> ${expectedHour})`);
+    assert.equal(draggedHour.dragging, false);
+    assert.equal(draggedHour.active, String(expectedHour), 'active row should follow the dragged value');
+    assert.ok(Math.abs(draggedHour.top - expectedHour * 44) <= 2, `wheel should snap to the row: top=${draggedHour.top}`);
+
+    // Drag the minute column one row in a direction that never hits the 0 boundary.
+    const minuteUp = start.minute === 0;
+    const mbox = await win.locator('#wheelMinute').boundingBox();
+    const mx = mbox.x + mbox.width / 2;
+    const my = mbox.y + mbox.height / 2;
+    await win.mouse.move(mx, my);
+    await win.mouse.down();
+    for (let i = 1; i <= 8; i += 1) {
+      await win.mouse.move(mx, my + (minuteUp ? -1 : 1) * (44 * i) / 8);
+      await win.waitForTimeout(20);
+    }
+    await win.waitForTimeout(130);
+    await win.mouse.up();
+    await win.waitForTimeout(520);
+    const expectedMinute = minuteUp ? start.minute + 1 : start.minute - 1;
+    const draggedMinute = await win.evaluate(() => Number(document.getElementById('wheelMinute').dataset.value));
+    assert.equal(draggedMinute, expectedMinute, `minute drag should move one row (${start.minute} -> ${expectedMinute})`);
+
+    // Save and verify the persisted time equals the dragged values.
+    await win.fill('#nameInput', '滚轮日程');
+    await win.click('[data-action-key="volume"]');
+    await win.evaluate(() => {
+      const slider = document.getElementById('volumeSlider');
+      slider.value = '42';
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await win.click('[data-repeat="daily"]');
+    await win.click('#durationChips [data-preset="30"]');
+    const expected = await win.evaluate(() => ({
+      hour: Number(document.getElementById('wheelHour').dataset.value),
+      minute: Number(document.getElementById('wheelMinute').dataset.value),
+    }));
+    await win.click('#sheetDone');
+    await win.waitForTimeout(750);
+    let data = readData();
+    assert.equal(data.schedules.length, 1);
+    const created = data.schedules[0];
+    assert.equal(created.name, '滚轮日程');
+    assert.equal(created.hour, expected.hour);
+    assert.equal(created.minute, expected.minute);
+    assert.equal(created.volume, 42);
+    assert.equal(created.action, 'volume');
+    logStep(`dragged wheel to ${String(created.hour).padStart(2, '0')}:${String(created.minute).padStart(2, '0')} and saved volume 42%`);
+
+    // Drag again and click 完成 immediately, before the glide animation ends:
+    // the committed wheel value must be saved even while it is still settling.
+    await cardByName('滚轮日程').click();
+    await win.waitForSelector('.sheet-layer');
+    await win.waitForTimeout(450);
+    const saved = readData().schedules[0];
+    const box2 = await win.locator('#wheelMinute').boundingBox();
+    const mx2 = box2.x + box2.width / 2;
+    const my2 = box2.y + box2.height / 2;
+    const up2 = saved.minute === 0;
+    await win.mouse.move(mx2, my2);
+    await win.mouse.down();
+    await win.mouse.move(mx2, my2 + (up2 ? -1 : 1) * 44, { steps: 8 });
+    await win.waitForTimeout(120);
+    await win.mouse.up();
+    const quickTarget = await win.evaluate(() => Number(document.getElementById('wheelMinute').dataset.value));
+    assert.equal(quickTarget, up2 ? saved.minute + 1 : saved.minute - 1);
+    await win.click('#sheetDone');
+    await win.waitForTimeout(750);
+    const afterQuick = readData().schedules[0];
+    assert.equal(afterQuick.name, '滚轮日程');
+    assert.equal(afterQuick.minute, quickTarget, 'saving while the wheel still glides must keep the dragged target');
+    assert.equal(afterQuick.hour, saved.hour);
+    logStep(`immediate save during snap glide persisted minute ${String(quickTarget).padStart(2, '0')}`);
+  });
+
+  await test('right-click schedule menu offers edit, run-now, toggle, duplicate and two-step delete', async () => {
+    const target = cardByName('滚轮日程');
+    const box = await target.boundingBox();
+    await win.mouse.click(box.x + 260, box.y + box.height / 2, { button: 'right' });
+    await win.waitForSelector('.ctx-menu', { timeout: 3000 });
+    await win.waitForTimeout(240);
+    const info = await win.evaluate(() => {
+      const menu = document.querySelector('.ctx-menu');
+      const r = menu.getBoundingClientRect();
+      return {
+        items: [...document.querySelectorAll('.ctx-item')].map((b) => b.innerText.trim()),
+        meta: document.querySelector('.ctx-meta')?.textContent,
+        rect: { x: r.x, y: r.y, w: r.width, h: r.height },
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+      };
+    });
+    assert.deepEqual(info.items, ['编辑日程', '立即试运行', '停用日程', '复制日程', '删除日程']);
+    assert.match(info.meta, /每天/);
+    assert.ok(info.rect.x >= 6 && info.rect.y >= 6, `menu should keep a margin: ${JSON.stringify(info.rect)}`);
+    assert.ok(info.rect.x + info.rect.w <= info.vw - 6, 'menu must stay inside viewport horizontally');
+    assert.ok(info.rect.y + info.rect.h <= info.vh - 6, 'menu must stay inside viewport vertically');
+
+    // Clicking the backdrop closes the menu without triggering the card underneath.
+    await win.mouse.click(40, 500);
+    await win.waitForTimeout(340);
+    assert.equal(await win.locator('.ctx-menu').count(), 0);
+    assert.equal(await win.locator('.sheet-layer').count(), 0, 'dismissing the menu must not open the editor');
+    logStep(`right-click menu lists ${info.items.join(' / ')} and stays within the window`);
+
+    // Duplicate.
+    await openCardMenu('滚轮日程');
+    await win.click('.ctx-item[data-menu-action="duplicate"]');
+    await win.waitForTimeout(750);
+    let data = readData();
+    assert.equal(data.schedules.length, 2);
+    const copy = data.schedules.find((s) => s.name === '滚轮日程 副本');
+    assert.ok(copy, 'copy should be named with 副本 suffix');
+    assert.equal(copy.action, 'volume');
+    assert.equal(copy.volume, 42);
+    assert.deepEqual(copy.repeat, { type: 'daily' });
+    assert.equal(copy.hour, data.schedules.find((s) => s.name === '滚轮日程').hour);
+    assert.equal(await win.locator('.schedule-card').count(), 2);
+    logStep('duplicate created 滚轮日程 副本 with the same action, volume, time and repeat');
+
+    // Toggle off via menu.
+    await openCardMenu('滚轮日程');
+    await win.click('.ctx-item[data-menu-action="toggle"]');
+    await win.waitForTimeout(750);
+    data = readData();
+    assert.equal(data.schedules.find((s) => s.name === '滚轮日程').enabled, false);
+    assert.equal(await win.locator('.ctx-menu').count(), 0);
+    assert.match(await win.locator('.toast').last().innerText(), /已停用「滚轮日程」/);
+    logStep('menu toggle disabled the schedule and reported it');
+
+    // Two-step delete via menu (order may re-sort after disabling, so re-query the card).
+    await openCardMenu('滚轮日程');
+    await win.click('.ctx-item[data-menu-action="delete"]');
+    assert.equal(await win.textContent('.ctx-delete-label'), '再点一次，确认删除');
+    assert.equal(await win.locator('.ctx-menu').count(), 1, 'first delete click only arms');
+    await win.waitForTimeout(180);
+    assert.equal(readData().schedules.length, 2, 'nothing removed before the second click');
+    await win.click('.ctx-item[data-menu-action="delete"]');
+    await win.waitForTimeout(750);
+    data = readData();
+    assert.equal(data.schedules.length, 1);
+    assert.equal(data.schedules[0].name, '滚轮日程 副本');
+    assert.equal(await win.locator('.ctx-menu').count(), 0);
+    logStep('menu delete required a second confirming click and removed only the chosen schedule');
+
+    // Edit via menu opens the editor prefilled.
+    const copyCard = cardByName('滚轮日程 副本');
+    await openCardMenu('滚轮日程 副本');
+    await win.click('.ctx-item[data-menu-action="edit"]');
+    await win.waitForSelector('.sheet-layer');
+    await win.waitForTimeout(420);
+    assert.equal(await win.inputValue('#nameInput'), '滚轮日程 副本');
+    await win.keyboard.press('Escape');
+    await win.waitForTimeout(350);
+    assert.equal(await win.locator('.sheet-layer').count(), 0);
+
+    // Keyboard menu (Shift+F10) and arrow navigation.
+    await copyCard.focus();
+    await win.keyboard.press('Shift+F10');
+    await win.waitForSelector('.ctx-menu');
+    await win.waitForTimeout(200);
+    assert.equal(await win.locator('.ctx-item').count(), 5);
+    await win.keyboard.press('ArrowDown');
+    assert.equal(await win.evaluate(() => document.activeElement?.dataset.menuAction), 'run');
+    await win.keyboard.press('Escape');
+    await win.waitForTimeout(300);
+    assert.equal(await win.locator('.ctx-menu').count(), 0);
+    const focusedBack = await win.evaluate(() => document.activeElement?.classList.contains('schedule-card'));
+    assert.equal(focusedBack, true, 'Escape should return focus to the schedule card');
+    logStep('edit opens the filled editor; Shift+F10 opens the menu and Escape restores focus');
+
+    // Run-now via menu applies real audio and starts a session.
+    await openCardMenu('滚轮日程 副本');
+    await win.click('.ctx-item[data-menu-action="run"]');
+    const during = await waitAudio((s) => s.muted === false && Math.abs(s.volume - 42) <= 1, 7000);
+    assert.equal(during.muted, false);
+    data = readData();
+    assert.equal(data.sessions.length, 1);
+    assert.equal(data.sessions[0].label, '滚轮日程 副本');
+    await win.waitForFunction(() => document.querySelector('.hero-desc')?.textContent.includes('滚轮日程 副本'), null, { timeout: 4000 });
+    logStep('menu run-now applied volume 42% (unmuted) and created a restore session');
+
+    // Non-audio schedules do not offer run-now.
+    const futureHour = (new Date().getHours() + 4) % 24;
+    const lock = await win.evaluate(
+      (h) =>
+        window.quietime.createSchedule({
+          name: '锁屏测试',
+          action: 'lock',
+          hour: h,
+          minute: 0,
+          restore: false,
+          durationMin: 30,
+          repeat: { type: 'daily' },
+          enabled: true,
+        }),
+      futureHour
+    );
+    assert.equal(lock.ok, true, JSON.stringify(lock));
+    await win.waitForTimeout(450);
+    const lockCard = cardByName('锁屏测试');
+    const lbox = await lockCard.boundingBox();
+    await win.mouse.click(lbox.x + 260, lbox.y + lbox.height / 2, { button: 'right' });
+    await win.waitForSelector('.ctx-menu');
+    await win.waitForTimeout(180);
+    const lockItems = await win.evaluate(() => [...document.querySelectorAll('.ctx-item')].map((b) => b.innerText.trim()));
+    assert.deepEqual(lockItems, ['编辑日程', '停用日程', '复制日程', '删除日程']);
+    await win.keyboard.press('Escape');
+    await win.waitForTimeout(260);
+    const cleaned = await win.evaluate((id) => window.quietime.deleteSchedule(id), lock.schedule.id);
+    assert.equal(cleaned.ok, true);
+    await win.waitForTimeout(350);
+    logStep('lock schedule menu hides run-now (audio actions only)');
+  });
+  await close();
   await close();
 
   /* ---------------- profile: catchup (boot inside an active restore window) ---------------- */

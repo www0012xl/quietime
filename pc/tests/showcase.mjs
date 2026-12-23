@@ -12,17 +12,21 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
 const helperExe = path.join(root, 'native', 'target', 'release', 'quietime-helper.exe');
-const dataDir = path.join(root, 'tests', '.tmp', 'showcase');
+let dataDir = path.join(root, 'tests', '.tmp', 'showcase');
 const shotsDir = path.join(root, 'screenshots');
 function helper(...args) {
   const out = execFileSync(helperExe, args, { encoding: 'utf8' }).trim();
   return JSON.parse(out.split(/\r?\n/).pop());
 }
 const initial = helper('status');
+try {
+  fs.rmSync(dataDir, { recursive: true, force: true });
+} catch (error) {
+  // Sandbox bulk-delete guards can refuse old Electron profile folders.
+  dataDir = path.join(root, 'tests', '.tmp', `showcase-${Date.now()}`);
+}
 const env = { ...process.env, QUIETIME_USER_DATA: dataDir };
 delete env.ELECTRON_RUN_AS_NODE;
-
-fs.rmSync(dataDir, { recursive: true, force: true });
 fs.mkdirSync(dataDir, { recursive: true });
 fs.mkdirSync(shotsDir, { recursive: true });
 
@@ -66,6 +70,15 @@ try {
   assert.equal(await win.locator('.schedule-card').count(), 4);
 
   await win.screenshot({ path: path.join(shotsDir, 'schedules.png') });
+
+  // Right-click menu on the first schedule card.
+  const menuBox = await win.locator('.schedule-card').first().boundingBox();
+  await win.mouse.click(menuBox.x + 280, menuBox.y + menuBox.height / 2, { button: 'right' });
+  await win.waitForSelector('.ctx-menu');
+  await win.waitForTimeout(300);
+  await win.screenshot({ path: path.join(shotsDir, 'context-menu.png') });
+  await win.keyboard.press('Escape');
+  await win.waitForTimeout(350);
 
   // Toggle once and capture the opposite audio state, then toggle back.
   await win.click('.hero [data-action="hero-mute"]');
