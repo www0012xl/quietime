@@ -1,0 +1,12 @@
+node_modules/
+.toolchain/
+tests/.tmp/
+dist/
+dist-*/
+*.log
+
+# 只保留编译好的系统控制助手（供直接运行与 E2E 使用），忽略其余构建产物
+native/target/*
+!native/target/release/
+native/target/release/*
+!native/target/release/quietime-helper.exe

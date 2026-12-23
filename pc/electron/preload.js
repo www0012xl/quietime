@@ -1,0 +1,35 @@
+'use strict';
+
+const { contextBridge, ipcRenderer } = require('electron');
+
+function subscribe(channel, callback) {
+  const listener = (_event, payload) => callback(payload);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+}
+
+contextBridge.exposeInMainWorld('quietime', {
+  bootstrap: () => ipcRenderer.invoke('app:bootstrap'),
+  onState: (callback) => subscribe('app:state', callback),
+  onMaximizedChange: (callback) => subscribe('window:maximized', callback),
+
+  createSchedule: (payload) => ipcRenderer.invoke('schedule:create', payload),
+  updateSchedule: (id, payload) => ipcRenderer.invoke('schedule:update', id, payload),
+  deleteSchedule: (id) => ipcRenderer.invoke('schedule:delete', id),
+  toggleSchedule: (id, enabled) => ipcRenderer.invoke('schedule:toggle', id, enabled),
+  runScheduleNow: (id) => ipcRenderer.invoke('schedule:run-now', id),
+
+  toggleMute: () => ipcRenderer.invoke('audio:toggle-mute'),
+  refreshAudio: () => ipcRenderer.invoke('audio:refresh'),
+
+  updateSettings: (patch) => ipcRenderer.invoke('settings:update', patch),
+  testNotification: () => ipcRenderer.invoke('app:test-notification'),
+  openDataFolder: () => ipcRenderer.invoke('app:open-data-folder'),
+
+  window: {
+    minimize: () => ipcRenderer.invoke('window:minimize'),
+    toggleMaximize: () => ipcRenderer.invoke('window:toggle-maximize'),
+    close: () => ipcRenderer.invoke('window:close'),
+    isMaximized: () => ipcRenderer.invoke('window:is-maximized'),
+  },
+});

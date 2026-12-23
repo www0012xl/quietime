@@ -1,0 +1,29 @@
+真实时钟测试记录 — node tests/realtime.mjs（v1.0.1 事件驱动调度器）
+====================================================================
+环境：Windows 11 x64（10.0.26100），本机默认播放设备，真实系统时钟
+初始系统音频状态：muted=true, volume=80%
+
+测试用例：
+  一次性日程「实时触发校验」：仅一次，目标为下一个分钟边界（10:15:00），
+  操作 = 调节音量（volume 33%，取消静音），结束后恢复 = 是，持续 5 分钟。
+  预期：10:15:00 自动触发 → 真实系统音量变为 33% 且取消静音，记录恢复会话（结束时间 10:20:00）；
+        10:20:00 自动恢复 → 真实系统回到初始的 80% + 静音，会话清空。
+
+原始日志（本次运行，2026-12-23）：
+[10:14:12] initial audio: {"ok":true,"muted":true,"volume":80,"scalar":0.8}
+[10:14:12] target fire time: 2026-12-23 10:15:00 (47s from now)
+[10:15:02] audio 3s after target: {"ok":true,"muted":false,"volume":33,"scalar":0.33}
+  ✓ schedule fired on the real clock; session active until 10:20:00
+[10:20:01] audio 2s after session end: {"ok":true,"muted":true,"volume":80,"scalar":0.8}
+  ✓ restore timer fired 2s after endAt; original audio state restored
+REALTIME TEST PASSED
+Final audio restore: {"ok":true,"muted":true,"volume":80,"scalar":0.8}
+REALTIME_EXIT=0
+
+结论：
+  - 真实定时器在分钟边界按时触发（观测点 10:15:02，已处于 33% / 未静音；状态文件 lastRunAt >= 10:15:00）。
+  - 5 分钟恢复定时器按时触发（观测点 10:20:01，已恢复 80% / 静音；sessions=[]、baseline=null）。
+  - 应用未关闭、未使用快进；测试结束后系统音频与测试前完全一致。
+  - v1.0.0 的同项测试（09:33:00 触发 / 09:38:00 恢复）同样通过；v1.0.1 改为单定时器事件驱动后复测通过。
+
+过程截图：screenshots/realtime-active.png（触发后）、screenshots/realtime-restored.png（恢复后）

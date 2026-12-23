@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0.06" y1="0.02" x2="0.94" y2="1">
+      <stop offset="0" stop-color="#63B8FF"/>
+      <stop offset="0.38" stop-color="#0F86FF"/>
+      <stop offset="0.78" stop-color="#0B5CE6"/>
+      <stop offset="1" stop-color="#1B3BC4"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.2" cy="0.1" r="0.82">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="0.38" stop-color="#9AD4FF" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#9AD4FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="shade" cx="0.85" cy="0.95" r="0.7">
+      <stop offset="0" stop-color="#061A78" stop-opacity="0.42"/>
+      <stop offset="1" stop-color="#061A78" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="moon" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E3F0FF"/>
+    </linearGradient>
+    <mask id="crescent">
+      <rect x="0" y="0" width="1024" height="1024" fill="#000000"/>
+      <circle cx="484" cy="528" r="226" fill="#FFFFFF"/>
+      <circle cx="578" cy="450" r="190" fill="#000000"/>
+    </mask>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.62"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.16"/>
+    </linearGradient>
+  </defs>
+
+  <!-- squircle body -->
+  <rect x="24" y="24" width="976" height="976" rx="232" fill="url(#bg)"/>
+  <rect x="24" y="24" width="976" height="976" rx="232" fill="url(#glow)"/>
+  <rect x="24" y="24" width="976" height="976" rx="232" fill="url(#shade)"/>
+
+  <!-- glass rim -->
+  <rect x="35" y="35" width="954" height="954" rx="222" fill="none" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="5"/>
+  <path d="M 92 300 C 132 152 240 76 392 58" fill="none" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="10" stroke-linecap="round"/>
+
+  <!-- timer ring -->
+  <circle cx="512" cy="512" r="328" fill="none" stroke="url(#ring)" stroke-width="24" stroke-linecap="round"
+          stroke-dasharray="1256 805" transform="rotate(-124 512 512)"/>
+
+  <!-- crescent -->
+  <g mask="url(#crescent)" opacity="0.28" transform="translate(12 22)">
+    <rect x="0" y="0" width="1024" height="1024" fill="#06237E"/>
+  </g>
+  <g mask="url(#crescent)">
+    <rect x="0" y="0" width="1024" height="1024" fill="url(#moon)"/>
+  </g>
+
+  <!-- sparkle -->
+  <path d="M 722 300 C 727 331 743 347 774 352 C 743 357 727 373 722 404 C 717 373 701 357 670 352 C 701 347 717 331 722 300 Z" fill="#FFFFFF"/>
+  <circle cx="760" cy="492" r="15" fill="#FFFFFF" fill-opacity="0.88"/>
+  <circle cx="706" cy="566" r="9" fill="#FFFFFF" fill-opacity="0.62"/>
+</svg>

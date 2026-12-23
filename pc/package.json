@@ -1,0 +1,79 @@
+{
+  "name": "quietime",
+  "productName": "Quietime",
+  "version": "1.0.1",
+  "description": "静刻 — 按时为 Windows 静音与调节状态",
+  "main": "electron/main.js",
+  "author": "Quietime",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "helper:build": "cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path native/Cargo.toml",
+    "icons": "node scripts/make-icons.mjs",
+    "test": "node tests/e2e.mjs",
+    "pack": "electron-builder --win dir",
+    "dist": "electron-builder --win nsis"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0",
+    "playwright-core": "^1.56.0",
+    "sharp": "^0.34.0"
+  },
+  "build": {
+    "appId": "com.quietime.app",
+    "productName": "Quietime",
+    "copyright": "Copyright © 2026 Quietime",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "electron/**/*",
+      "renderer/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "native/target/release/quietime-helper.exe",
+        "to": "bin/quietime-helper.exe"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
+      },
+      {
+        "from": "renderer/assets/icon.png",
+        "to": "icon.png"
+      }
+    ],
+    "asar": true,
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "Quietime-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "静刻 Quietime",
+      "installerLanguages": [
+        "zh_CN"
+      ],
+      "language": "2052",
+      "runAfterFinish": false,
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}
