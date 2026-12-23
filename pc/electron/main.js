@@ -30,6 +30,11 @@ if (process.env.QUIETIME_USER_DATA) {
 // compositing avoids a busy GPU process, and background Chromium services
 // (update checks, sync, translation, media router) are turned off.
 app.disableHardwareAcceleration();
+// The UI only renders local files and never touches the network: skip proxy
+// auto-detection (no ProxyResolver helper) and fold the software GPU thread
+// into the browser process (no separate GPU process), saving two helpers.
+app.commandLine.appendSwitch('no-proxy-server');
+app.commandLine.appendSwitch('in-process-gpu');
 app.commandLine.appendSwitch('disable-background-networking');
 app.commandLine.appendSwitch('disable-component-update');
 app.commandLine.appendSwitch('disable-sync');

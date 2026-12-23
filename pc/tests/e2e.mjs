@@ -215,7 +215,7 @@ try {
     assert.equal(dom.sheetOpen, false, 'no editor/new-schedule sheet may open on launch');
     assert.equal(dom.emptyVisible, true);
     assert.equal(dom.heroTitle, initial.muted ? '此刻，万籁俱寂' : '声音已开启');
-    assert.equal(facts.version, '1.0.3');
+    assert.equal(facts.version, '1.0.4');
     // Default size must be clearly smaller than the full work area: 1080×720-ish with visible margins.
     const { bounds, workArea } = facts;
     assert.ok(bounds.width <= 1088 && bounds.width >= 1060, `unexpected default width ${bounds.width}`);

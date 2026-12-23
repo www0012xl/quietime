@@ -2,7 +2,7 @@
 
 按你设定的时间，让 Windows 电脑自动静音、取消静音、调节音量，或锁定屏幕、关闭显示器、进入睡眠；支持结束后自动恢复原状。电脑不在静音时段开机也没关系：只要在生效时段内开机/唤醒，会自动检测并补执行。界面参考 iOS App Store：分组背景、大圆角卡片、iOS 风格开关、分段控件与编辑精选模板。
 
-> 当前交付 **PC（Windows）端 v1.0.3**；Android 端待后续开发。
+> 当前交付 **PC（Windows）端 v1.0.4**；Android 端待后续开发。
 
 ![静刻 Quietime 日程页](pc/screenshots/schedules.png)
 
@@ -10,12 +10,18 @@
 
 | 位置 | 说明 |
 | --- | --- |
-| [Releases](https://github.com/www0012xl/quietime/releases/latest) | 预编译产物：`Quietime-Setup-1.0.3.exe` 安装程序（Windows x64，NSIS，可选安装目录、创建桌面与开始菜单快捷方式，约 117 MB）；`Quietime-1.0.3-win-x64-portable.zip` 免安装压缩包（解压后直接运行 `Quietime.exe`，约 152 MB） |
+| [Releases](https://github.com/www0012xl/quietime/releases/latest) | 预编译产物：`Quietime-Setup-1.0.4.exe` 安装程序（Windows x64，NSIS，可选安装目录、创建桌面与开始菜单快捷方式，约 99 MB）；`Quietime-1.0.4-win-x64-portable.zip` 免安装压缩包（解压后直接运行 `Quietime.exe`，约 126 MB） |
 | [`pc/`](pc) | Windows 端完整源码（Electron + 原生 HTML/CSS/JS + Rust 系统控制助手），可自行构建 |
 | [`pc/README.md`](pc/README.md) | 功能说明、补执行与恢复规则、资源占用实测、构建方式、测试记录 |
 | [`pc/screenshots/`](pc/screenshots) | 界面截图（含右键菜单 `context-menu.png`） |
 
 > 安装包超过 GitHub 单文件 100 MB 限制，因此可执行文件只放在 Releases，不进入 Git 仓库历史。
+
+## v1.0.4 新增：更省内存、更小体积
+
+- **常驻进程 5 → 3**：应用只显示本地页面、不发起任何网络请求，因此关闭代理自动探测（不再启动 ProxyResolver 辅助进程），并把软件合成用的 GPU 线程并入主进程（不再保留独立 GPU 进程）。调度、托盘、通知行为不变。
+- **内存进一步下降**：本机安装版空闲实测，总私有内存 137.6 MB → 93.9 MB（约 −32%）；同方式冷启动空闲总工作集 391.8 MB → 282.9 MB（约 −28%，之后随系统回收继续下降）；空闲 CPU 仍为 0%，音频状态为「静音 · 80%」。
+- **安装包与免安装包更小**：安装包 122.6 MB → 103.9 MB（−15.3%），免安装 zip 159.7 MB → 132.0 MB（−17.4%），解压后目录约 381 MB → 277 MB（−27%）。做法：随包只保留中文 / 英文两套语言包（55 → 2），移除了本应用始终用不到的 GPU / WebGPU / Vulkan 着色器组件（`dxcompiler.dll`、`d3dcompiler_47.dll`、`vk_swiftshader.dll`、`vulkan-1.dll` 等 5 个文件，约 37 MB），并启用最高压缩级别。功能与界面不变。
 
 ## v1.0.3 新增：法定工作日
 
@@ -39,7 +45,7 @@
 
 ## 30 秒上手
 
-1. 从 [Releases](https://github.com/www0012xl/quietime/releases/latest) 下载 `Quietime-Setup-1.0.3.exe` 完成安装，从桌面或开始菜单打开「静刻 Quietime」；首次打开是「日程」首页，不会自动弹出新建窗口。也可以下载免安装压缩包 `Quietime-1.0.3-win-x64-portable.zip`，解压后运行 `Quietime.exe`。
+1. 从 [Releases](https://github.com/www0012xl/quietime/releases/latest) 下载 `Quietime-Setup-1.0.4.exe` 完成安装，从桌面或开始菜单打开「静刻 Quietime」；首次打开是「日程」首页，不会自动弹出新建窗口。也可以下载免安装压缩包 `Quietime-1.0.4-win-x64-portable.zip`，解压后运行 `Quietime.exe`。
 2. 在「日程」页点右上角 **+** 新建，或到「模板」页一键添加「夜间安眠 / 午间小憩 / 深度工作 / 会议专注 / 周末影院」。
 3. 设置操作（系统静音、取消静音、调节音量、锁定屏幕、关闭显示器、进入睡眠）、时间、重复方式；声音类操作可选「结束后恢复原状」及时长。
 4. 关闭主窗口后应用留在系统托盘继续按时执行；托盘菜单可随时静音/取消静音或退出。
@@ -48,6 +54,6 @@
 
 - 需要 **Windows 10 / 11 x64**；应用保持运行（最小化或驻留托盘均可）时日程才会按时触发，关机/睡眠错过的日程在重新开机/唤醒后按补执行规则处理。
 - 静默控制的是 Windows **默认播放设备的主音量**；锁屏、关屏、睡眠是系统级动作，不支持结束后恢复，也不会在开机后发现已过点而补执行。
-- 已有旧版本可直接运行 `Quietime-Setup-1.0.3.exe` 覆盖安装，日程数据保留；安装前请先从托盘退出正在运行的静刻，安装完成后再打开。
+- 已有旧版本可直接运行 `Quietime-Setup-1.0.4.exe` 覆盖安装，日程数据保留；安装前请先从托盘退出正在运行的静刻，安装完成后再打开。
 - 安装包未签名，SmartScreen 可能提示；应用不联网、无账户，数据仅保存在本机（`%APPDATA%\Quietime\quietime-data.json`）。
 - Android 端尚未开始，将在 PC 端定稿后按同样设计语言实现（受 Android 系统权限约束，届时单独说明）。

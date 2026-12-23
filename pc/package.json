@@ -1,7 +1,7 @@
 {
   "name": "quietime",
   "productName": "Quietime",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "静刻 — 按时为 Windows 静音与调节状态",
   "main": "electron/main.js",
   "author": "Quietime",
@@ -25,6 +25,8 @@
     "appId": "com.quietime.app",
     "productName": "Quietime",
     "copyright": "Copyright © 2026 Quietime",
+    "compression": "maximum",
+    "afterPack": "build/after-pack.cjs",
     "directories": {
       "output": "dist",
       "buildResources": "build"
