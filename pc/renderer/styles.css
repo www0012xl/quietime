@@ -2520,6 +2520,24 @@ img {
   box-shadow: 0 5px 11px -4px rgba(0, 122, 255, 0.6);
 }
 
+.repeat-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ink-3);
+  font-weight: 550;
+}
+
+.repeat-hint .ic {
+  width: 12px;
+  height: 12px;
+  color: var(--ink-4);
+}
+
+.repeat-hint.is-hidden {
+  display: none;
+}
+
 .once-date-row {
   display: flex;
   align-items: center;

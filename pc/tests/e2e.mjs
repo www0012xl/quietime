@@ -215,7 +215,7 @@ try {
     assert.equal(dom.sheetOpen, false, 'no editor/new-schedule sheet may open on launch');
     assert.equal(dom.emptyVisible, true);
     assert.equal(dom.heroTitle, initial.muted ? '此刻，万籁俱寂' : '声音已开启');
-    assert.equal(facts.version, '1.0.2');
+    assert.equal(facts.version, '1.0.3');
     // Default size must be clearly smaller than the full work area: 1080×720-ish with visible margins.
     const { bounds, workArea } = facts;
     assert.ok(bounds.width <= 1088 && bounds.width >= 1060, `unexpected default width ${bounds.width}`);
@@ -321,7 +321,23 @@ try {
     await win.waitForTimeout(400);
     assert.equal(await win.locator('.schedule-card').count(), 3);
     assert.match(await win.locator('.section-title').innerText(), /我的日程\s*3/);
-    logStep('added 夜间安眠 / 午间小憩 / 周末影院 and confirmed normalized schedules');
+
+    // Statutory workday repeat: card label + editor hint visibility toggle.
+    const lunchCard = cardByName('午间小憩');
+    assert.match((await lunchCard.innerText()).replace(/\s+/g, ' '), /法定工作日/, 'weekday schedule card should say 法定工作日');
+    await lunchCard.click();
+    await win.waitForSelector('.sheet-layer');
+    await win.waitForTimeout(420);
+    assert.equal(await win.locator('#repeatNote').isVisible(), true, 'weekday repeat should explain the statutory calendar');
+    assert.match(await win.locator('#repeatNote').innerText(), /法定节假日.*调休补班/);
+    await win.click('[data-repeat="daily"]');
+    assert.equal(await win.locator('#repeatNote').isVisible(), false, 'other repeat modes hide the workday calendar note');
+    await win.click('[data-repeat="weekdays"]');
+    assert.equal(await win.locator('#repeatNote').isVisible(), true);
+    await win.keyboard.press('Escape');
+    await win.waitForTimeout(380);
+    assert.equal(await win.locator('.sheet-layer').count(), 0);
+    logStep('added 夜间安眠 / 午间小憩 / 周末影院; 法定工作日 label and editor calendar hint verified');
   });
   await close();
   restoreBaseline(initial);

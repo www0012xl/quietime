@@ -33,6 +33,12 @@ const START_GRACE_MS = AUDIO_GRACE_MS; // kept for UI countdown tolerance
 const MIN_DURATION_MIN = 5;
 const MAX_DURATION_MIN = 24 * 60;
 
+const { isStatutoryWorkday } = require('./holidays');
+
+// A long Spring Festival break plus its makeup days can leave a 10-day gap
+// between two statutory workdays, so scan wide enough to cross it.
+const MAX_SEARCH_DAYS = 40;
+
 const pad2 = (n) => String(n).padStart(2, '0');
 
 function formatClock(hour, minute) {
@@ -59,6 +65,8 @@ function allowedWeekdays(repeat) {
     case 'daily':
       return [0, 1, 2, 3, 4, 5, 6];
     case 'weekdays':
+      // Statutory workdays are resolved by date (holidays + makeup weekends);
+      // this weekday list is only the fallback / label shape.
       return [1, 2, 3, 4, 5];
     case 'weekends':
       return [0, 6];
@@ -67,6 +75,22 @@ function allowedWeekdays(repeat) {
     default:
       return [];
   }
+}
+
+/**
+ * Whether a specific calendar day belongs to a repeat rule.
+ * - weekdays: officially announced statutory workdays (holidays skipped,
+ *   makeup working weekends included; other years fall back to Mon–Fri).
+ * - daily / weekends / custom: plain weekday matching.
+ */
+function isAllowedRepeatDate(repeat, date) {
+  if (repeat.type === 'weekdays') return isStatutoryWorkday(date);
+  return allowedWeekdays(repeat).includes(date.getDay());
+}
+
+function hasAllowedDates(repeat) {
+  if (repeat.type === 'weekdays') return true;
+  return allowedWeekdays(repeat).length > 0;
 }
 
 /**
@@ -86,12 +110,11 @@ function findPreviousOccurrence(schedule, now = new Date()) {
     return candidate.getTime() <= base.getTime() ? candidate.getTime() : null;
   }
 
-  const days = allowedWeekdays(repeat);
-  if (days.length === 0) return null;
+  if (!hasAllowedDates(repeat)) return null;
 
-  for (let offset = 0; offset <= 8; offset += 1) {
+  for (let offset = 0; offset <= MAX_SEARCH_DAYS; offset += 1) {
     const candidate = new Date(base.getFullYear(), base.getMonth(), base.getDate() - offset, hour, minute, 0, 0);
-    if (candidate.getTime() <= base.getTime() && days.includes(candidate.getDay())) {
+    if (candidate.getTime() <= base.getTime() && isAllowedRepeatDate(repeat, candidate)) {
       return candidate.getTime();
     }
   }
@@ -116,19 +139,18 @@ function computeNextRun(schedule, from = new Date()) {
     return candidate.getTime() > base.getTime() ? candidate.getTime() : null;
   }
 
-  const days = allowedWeekdays(repeat);
-  if (days.length === 0) return null;
+  if (!hasAllowedDates(repeat)) return null;
 
-  for (let offset = 0; offset <= 8; offset += 1) {
+  for (let offset = 0; offset <= MAX_SEARCH_DAYS; offset += 1) {
     const candidate = new Date(base.getFullYear(), base.getMonth(), base.getDate() + offset, hour, minute, 0, 0);
-    if (candidate.getTime() > base.getTime() && days.includes(candidate.getDay())) {
+    if (candidate.getTime() > base.getTime() && isAllowedRepeatDate(repeat, candidate)) {
       return candidate.getTime();
     }
   }
   return null;
 }
 
-/** Human readable repeat label, e.g. 每天 / 工作日 / 仅一次. */
+/** Human readable repeat label, e.g. 每天 / 法定工作日 / 仅一次. */
 function repeatLabel(schedule) {
   const repeat = schedule.repeat || {};
   switch (repeat.type) {
@@ -140,7 +162,7 @@ function repeatLabel(schedule) {
     case 'daily':
       return '每天';
     case 'weekdays':
-      return '工作日';
+      return '法定工作日';
     case 'weekends':
       return '周末';
     case 'custom': {
@@ -155,12 +177,12 @@ function repeatLabel(schedule) {
   }
 }
 
-/** Short label for compact UI: 每天 / 工作日 / 仅一次 ... */
+/** Short label for compact UI: 每天 / 法定工作日 / 仅一次 ... */
 function shortRepeatLabel(schedule) {
   const repeat = schedule.repeat || {};
   if (repeat.type === 'once') return '仅一次';
   if (repeat.type === 'daily') return '每天';
-  if (repeat.type === 'weekdays') return '工作日';
+  if (repeat.type === 'weekdays') return '法定工作日';
   if (repeat.type === 'weekends') return '周末';
   const days = allowedWeekdays(repeat);
   if (days.length === 7) return '每天';
@@ -281,6 +303,7 @@ module.exports = {
   parseDateKey,
   findPreviousOccurrence,
   computeNextRun,
+  isAllowedRepeatDate,
   repeatLabel,
   shortRepeatLabel,
   normalizeScheduleInput,

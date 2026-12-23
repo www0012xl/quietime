@@ -5,3 +5,7 @@
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# E2E 运行过程截图与演示片制作目录（本地保留，不入库）
+pc/screenshots/e2e-*.png
+video/

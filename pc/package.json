@@ -1,7 +1,7 @@
 {
   "name": "quietime",
   "productName": "Quietime",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "静刻 — 按时为 Windows 静音与调节状态",
   "main": "electron/main.js",
   "author": "Quietime",
@@ -11,7 +11,7 @@
     "start": "electron .",
     "helper:build": "cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path native/Cargo.toml",
     "icons": "node scripts/make-icons.mjs",
-    "test": "node tests/e2e.mjs",
+    "test": "node tests/scheduler.mjs && node tests/e2e.mjs",
     "pack": "electron-builder --win dir",
     "dist": "electron-builder --win nsis"
   },

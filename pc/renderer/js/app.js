@@ -162,7 +162,7 @@
     const repeat = schedule.repeat || {};
     if (repeat.type === 'once') return '仅一次';
     if (repeat.type === 'daily') return '每天';
-    if (repeat.type === 'weekdays') return '工作日';
+    if (repeat.type === 'weekdays') return '法定工作日';
     if (repeat.type === 'weekends') return '周末';
     const days = Array.from(new Set(repeat.days || []));
     if (days.length === 7) return '每天';
@@ -239,14 +239,14 @@
       restore: true,
       durationMin: 45,
       repeat: { type: 'weekdays' },
-      artLabel: '工作日 · 午间',
+      artLabel: '法定工作日 · 午间',
       artTime: '12:30',
       glyph: 'coffee',
       g1: '#58c7ff',
       g2: '#2f8bff',
       g3: '#3355d8',
-      desc: '工作日 12:30 自动静音 45 分钟，13:15 准时恢复。把午休还给自己。',
-      meta: '工作日 · 45 分钟',
+      desc: '法定工作日 12:30 自动静音 45 分钟，13:15 准时恢复；法定节假日跳过，调休补班日照常执行。',
+      meta: '法定工作日 · 45 分钟',
     },
     {
       key: 'focus',
@@ -258,14 +258,14 @@
       restore: true,
       durationMin: 90,
       repeat: { type: 'weekdays' },
-      artLabel: '工作日 · 上午',
+      artLabel: '法定工作日 · 上午',
       artTime: '09:30',
       glyph: 'zap',
       g1: '#ffc15e',
       g2: '#ff8a3d',
       g3: '#f0522b',
-      desc: '每天 09:30 进入 90 分钟的安静时段，集中处理最重要的一件事。',
-      meta: '工作日 · 90 分钟',
+      desc: '法定工作日 09:30 进入 90 分钟的安静时段，集中处理最重要的一件事。',
+      meta: '法定工作日 · 90 分钟',
     },
     {
       key: 'meeting',
@@ -277,14 +277,14 @@
       restore: true,
       durationMin: 60,
       repeat: { type: 'weekdays' },
-      artLabel: '工作日 · 午后',
+      artLabel: '法定工作日 · 午后',
       artTime: '14:00',
       glyph: 'users',
       g1: '#5fe3b5',
       g2: '#18b88a',
       g3: '#0a8a7a',
       desc: '14:00 起静音 1 小时，会议、通话或专注讨论都不再被提示音打断。',
-      meta: '工作日 · 60 分钟',
+      meta: '法定工作日 · 60 分钟',
     },
     {
       key: 'cinema',
@@ -400,7 +400,7 @@
         }</span>
       </button>`;
 
-    $('#versionFoot').textContent = `v${state.version || '1.0.2'}`;
+    $('#versionFoot').textContent = `v${state.version || '1.0.3'}`;
   }
 
   /* ------------------------------------------------------------------ */
@@ -794,7 +794,7 @@
             <div class="about-name">静刻<span>Quietime</span></div>
             <div class="about-desc">按时，把世界调成静音。<br />本地运行 · 无需账户 · 不联网</div>
           </div>
-          <div class="about-ver">v${esc(state.version || '1.0.2')}</div>
+          <div class="about-ver">v${esc(state.version || '1.0.3')}</div>
         </div>
       </div>`;
   }
@@ -1113,6 +1113,7 @@
       wheelHour: $('#wheelHour', layer),
       wheelMinute: $('#wheelMinute', layer),
       repeatSeg: $('#repeatSeg', layer),
+      repeatNote: $('#repeatNote', layer),
       onceDateRow: $('#onceDateRow', layer),
       weekdayRow: $('#weekdayRow', layer),
       datePrev: $('#datePrev', layer),
@@ -1225,13 +1226,20 @@
             </div>
 
             <div class="field-block">
-              <div class="field-label">重复</div>
+              <div class="fld-head">
+                <div class="field-label">重复</div>
+                <span class="field-hint repeat-hint ${draft.repeatType === 'weekdays' ? '' : 'is-hidden'}" id="repeatNote">${icon(
+                  'calendar'
+                )}<span>法定节假日跳过 · 调休补班照常</span></span>
+              </div>
               <div class="field-card repeat-card">
                 <div class="segmented" id="repeatSeg" role="radiogroup" aria-label="重复方式">
                   ${REPEAT_OPTIONS.map(
                     (option) =>
                       `<button class="seg-btn ${option.type === draft.repeatType ? 'is-selected' : ''}" type="button" role="radio"
-                        aria-checked="${option.type === draft.repeatType}" data-repeat="${option.type}">${option.label}</button>`
+                        aria-checked="${option.type === draft.repeatType}" data-repeat="${option.type}"${
+                          option.type === 'weekdays' ? ' title="法定工作日：法定节假日跳过，调休补班的周末照常执行"' : ''
+                        }>${option.label}</button>`
                   ).join('')}
                 </div>
                 <div class="once-date-row ${draft.repeatType === 'once' ? '' : 'is-hidden'}" id="onceDateRow">
@@ -1683,6 +1691,7 @@
     });
     els.onceDateRow.classList.toggle('is-hidden', draft.repeatType !== 'once');
     els.weekdayRow.classList.toggle('is-hidden', draft.repeatType !== 'custom');
+    els.repeatNote.classList.toggle('is-hidden', draft.repeatType !== 'weekdays');
     $$('.day-btn', els.weekdayRow).forEach((button) => {
       const selected = draft.days.has(Number(button.dataset.day));
       button.classList.toggle('is-selected', selected);
