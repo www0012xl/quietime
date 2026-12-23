@@ -3,11 +3,17 @@
 const fs = require('fs');
 const path = require('path');
 
+const DEFAULT_HOTKEYS = Object.freeze({
+  mute: 'Ctrl+Alt+M',
+  unmute: 'Ctrl+Alt+U',
+});
+
 const DEFAULT_SETTINGS = Object.freeze({
   launchAtLogin: false,
   closeToTray: true,
   notifications: true,
   reminders: true,
+  hotkeys: DEFAULT_HOTKEYS,
 });
 
 const EMPTY_WEEKDAYS = () => [0, 0, 0, 0, 0, 0, 0];
@@ -30,6 +36,14 @@ function defaultStats() {
   };
 }
 
+function defaultStopwatch() {
+  return { running: false, startedAt: 0, elapsedMs: 0 };
+}
+
+function defaultCountdown() {
+  return { running: false, endAt: 0, remainingMs: 0, totalMs: 0, finishedAt: 0 };
+}
+
 function defaultState() {
   return {
     version: 1,
@@ -39,8 +53,11 @@ function defaultState() {
     focus: null,
     awakeSession: null,
     baseline: null,
+    stopwatch: defaultStopwatch(),
+    countdown: defaultCountdown(),
+    floatHidden: false,
     windowSize: null,
-    settings: { ...DEFAULT_SETTINGS },
+    settings: { ...DEFAULT_SETTINGS, hotkeys: { ...DEFAULT_HOTKEYS } },
     stats: defaultStats(),
     workdayOverrides: { off: [], work: [] },
     ics: { fileName: null, importedAt: 0, events: [] },
@@ -51,6 +68,44 @@ function defaultState() {
 
 const num = (value, fallback = 0) => (Number.isFinite(value) ? Math.max(0, Math.round(value)) : fallback);
 const dateKeyOk = (key) => /^\d{4}-\d{2}-\d{2}$/.test(String(key || ''));
+
+function sanitizeStopwatch(raw) {
+  const base = defaultStopwatch();
+  if (!raw || typeof raw !== 'object') return base;
+  const elapsedMs = Math.max(0, Math.min(7 * 24 * 3600 * 1000, Math.round(Number(raw.elapsedMs) || 0)));
+  const startedAt = Number.isFinite(raw.startedAt) && raw.startedAt > 0 ? Math.round(raw.startedAt) : 0;
+  const running = Boolean(raw.running && startedAt);
+  return { running, startedAt: running ? startedAt : 0, elapsedMs };
+}
+
+function sanitizeCountdown(raw) {
+  const base = defaultCountdown();
+  if (!raw || typeof raw !== 'object') return base;
+  const totalMs = Math.max(0, Math.min(24 * 3600 * 1000, Math.round(Number(raw.totalMs) || 0)));
+  const remainingMs = Math.max(0, Math.min(24 * 3600 * 1000, Math.round(Number(raw.remainingMs) || 0)));
+  const endAt = Number.isFinite(raw.endAt) && raw.endAt > 0 ? Math.round(raw.endAt) : 0;
+  const running = Boolean(raw.running && endAt);
+  const finishedAt = Number.isFinite(raw.finishedAt) && raw.finishedAt > 0 ? Math.round(raw.finishedAt) : 0;
+  return {
+    running,
+    endAt: running ? endAt : 0,
+    remainingMs: running ? remainingMs : finishedAt ? 0 : remainingMs,
+    totalMs,
+    finishedAt: running ? 0 : finishedAt,
+  };
+}
+
+function sanitizeHotkeys(raw) {
+  const input = raw && typeof raw === 'object' ? raw : {};
+  const clean = (value, fallback) => {
+    if (typeof value !== 'string') return fallback;
+    return value.trim().slice(0, 40);
+  };
+  return {
+    mute: clean(input.mute, DEFAULT_HOTKEYS.mute),
+    unmute: clean(input.unmute, DEFAULT_HOTKEYS.unmute),
+  };
+}
 
 function sanitizeStats(raw) {
   const base = defaultStats();
@@ -223,6 +278,9 @@ class Store {
         raw.baseline && typeof raw.baseline === 'object' && Number.isFinite(raw.baseline.volume)
           ? { muted: Boolean(raw.baseline.muted), volume: Math.max(0, Math.min(100, Math.round(raw.baseline.volume))) }
           : null,
+      stopwatch: sanitizeStopwatch(raw.stopwatch),
+      countdown: sanitizeCountdown(raw.countdown),
+      floatHidden: Boolean(raw.floatHidden),
       windowSize:
         raw.windowSize &&
         typeof raw.windowSize === 'object' &&
@@ -238,6 +296,7 @@ class Store {
         closeToTray: typeof settingsIn.closeToTray === 'boolean' ? settingsIn.closeToTray : true,
         notifications: typeof settingsIn.notifications === 'boolean' ? settingsIn.notifications : true,
         reminders: typeof settingsIn.reminders === 'boolean' ? settingsIn.reminders : true,
+        hotkeys: sanitizeHotkeys(settingsIn.hotkeys),
       },
       stats: sanitizeStats(raw.stats),
       workdayOverrides: {
@@ -260,4 +319,4 @@ class Store {
   }
 }
 
-module.exports = { Store, DEFAULT_SETTINGS, defaultState, defaultStats };
+module.exports = { Store, DEFAULT_SETTINGS, DEFAULT_HOTKEYS, defaultState, defaultStats };

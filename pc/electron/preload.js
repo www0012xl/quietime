@@ -36,10 +36,18 @@ contextBridge.exposeInMainWorld('quietime', {
   importMeetings: (filePath) => ipcRenderer.invoke('meeting:import', filePath),
   clearMeetings: () => ipcRenderer.invoke('meeting:clear'),
 
+  stopwatch: (action) => ipcRenderer.invoke('timer:stopwatch', { action }),
+  countdown: (payload) => ipcRenderer.invoke('timer:countdown', payload),
+  setFloatHidden: (hidden) => ipcRenderer.invoke('float:set-hidden', hidden),
+  onFloatState: (callback) => subscribe('float:state', callback),
+  floatMenu: () => ipcRenderer.invoke('float:menu'),
+  floatDrag: (phase) => ipcRenderer.send('float:drag', phase),
+
   toggleMute: () => ipcRenderer.invoke('audio:toggle-mute'),
   refreshAudio: () => ipcRenderer.invoke('audio:refresh'),
 
   updateSettings: (patch) => ipcRenderer.invoke('settings:update', patch),
+  setHotkey: (kind, accelerator) => ipcRenderer.invoke('hotkeys:set', { kind, accelerator }),
   testNotification: () => ipcRenderer.invoke('app:test-notification'),
   openDataFolder: () => ipcRenderer.invoke('app:open-data-folder'),
 

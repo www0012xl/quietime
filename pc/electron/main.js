@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, Tray, Menu, ipcMain, Notification, nativeImage, shell, screen, powerMonitor, powerSaveBlocker, dialog } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, Notification, nativeImage, shell, screen, powerMonitor, powerSaveBlocker, dialog, globalShortcut } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -20,7 +20,7 @@ const {
   formatDateKey,
   formatEndClock,
 } = require('./scheduler');
-const { Store, DEFAULT_SETTINGS, defaultState, defaultStats } = require('./store');
+const { Store, DEFAULT_SETTINGS, DEFAULT_HOTKEYS, defaultState, defaultStats } = require('./store');
 const { parseIcs } = require('./ics');
 
 const TRAY_ACTION_LABELS = { lock: '锁定屏幕', displayOff: '关闭显示器', sleep: '进入睡眠' };
@@ -59,11 +59,19 @@ let store = null;
 let state = null;
 let isQuitting = false;
 let tickTimer = null;
+let countdownTimer = null;
+let floatWindow = null;
 let tickQueued = false;
 let resizeSaveTimer = null;
 let powerBlockerId = null;
 let startupReport = null;
 const remindedKeys = new Set();
+const HOTKEY_KINDS = ['mute', 'unmute'];
+const registeredHotkeys = { mute: null, unmute: null };
+const hotkeyStatus = {
+  mute: { registered: false, accelerator: '', error: null },
+  unmute: { registered: false, accelerator: '', error: null },
+};
 
 let audio = { ok: false, muted: false, volume: 50, updatedAt: 0, error: null };
 
@@ -127,6 +135,10 @@ function publicState() {
   return {
     ...state,
     audio,
+    hotkeyStatus: {
+      mute: { ...hotkeyStatus.mute },
+      unmute: { ...hotkeyStatus.unmute },
+    },
     version: app.getVersion(),
   };
 }
@@ -135,6 +147,7 @@ function broadcast() {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('app:state', publicState());
   }
+  sendFloatState();
   refreshTray();
 }
 
@@ -142,6 +155,8 @@ function commit() {
   store.save(state);
   broadcast();
   armScheduler();
+  armCountdownTimer();
+  updateFloatWindow();
 }
 
 /* ------------------------------------------------------------------ */
@@ -631,6 +646,16 @@ function initState() {
   // If the keep-awake window already ended while the app was closed, drop it
   // without firing its follow-up action (never put the PC to sleep on boot).
   if (state.awakeSession && state.awakeSession.endAt <= Date.now()) state.awakeSession = null;
+  state.stopwatch = loaded.stopwatch || { running: false, startedAt: 0, elapsedMs: 0 };
+  state.countdown = loaded.countdown || { running: false, endAt: 0, remainingMs: 0, totalMs: 0, finishedAt: 0 };
+  // A countdown that ran out while the app was closed finishes quietly on launch
+  // and leaves its "time up" bubble until the user resets it.
+  if (state.countdown.running && state.countdown.endAt && state.countdown.endAt <= Date.now()) {
+    state.countdown.running = false;
+    state.countdown.endAt = 0;
+    state.countdown.remainingMs = 0;
+    state.countdown.finishedAt = Date.now();
+  }
   state.baseline = loaded.baseline || null;
   state.ics = loaded.ics || { fileName: null, importedAt: 0, events: [] };
   state.workdayOverrides = loaded.workdayOverrides || { off: [], work: [] };
@@ -1010,9 +1035,308 @@ async function syncScheduleOccurrence(schedule, now) {
   return changed;
 }
 
+/* ------------------------------------------------------------------ */
+/* Stopwatch / countdown + floating bubble                             */
+/* ------------------------------------------------------------------ */
+
+function stopwatchElapsedNow(sw = state.stopwatch, now = Date.now()) {
+  if (!sw) return 0;
+  const stored = Math.max(0, Number(sw.elapsedMs) || 0);
+  return stored + (sw.running && sw.startedAt ? Math.max(0, now - sw.startedAt) : 0);
+}
+
+function countdownRemainingNow(cd = state.countdown, now = Date.now()) {
+  if (!cd) return 0;
+  if (cd.running && cd.endAt) return Math.max(0, cd.endAt - now);
+  if (cd.finishedAt) return 0;
+  return Math.max(0, Number(cd.remainingMs) || 0);
+}
+
+function hasActiveTask() {
+  if (!state) return false;
+  const sw = state.stopwatch || {};
+  const cd = state.countdown || {};
+  return Boolean(
+    (state.sessions && state.sessions.length) ||
+      state.focus ||
+      state.awakeSession ||
+      (state.timers && state.timers.length) ||
+      sw.running ||
+      (Number(sw.elapsedMs) || 0) > 0 ||
+      cd.running ||
+      (!cd.finishedAt && (Number(cd.remainingMs) || 0) > 0)
+  );
+}
+
+function floatVisible() {
+  if (!state || state.floatHidden) return false;
+  const sw = state.stopwatch || {};
+  const cd = state.countdown || {};
+  const swActive = Boolean(sw.running || (Number(sw.elapsedMs) || 0) > 0);
+  const cdActive = Boolean(cd.running || (Number(cd.remainingMs) || 0) > 0 || cd.finishedAt);
+  return swActive || cdActive;
+}
+
+function stopwatchToggle() {
+  const sw = state.stopwatch;
+  const now = Date.now();
+  if (sw.running) {
+    sw.elapsedMs = stopwatchElapsedNow(sw, now);
+    sw.startedAt = 0;
+    sw.running = false;
+  } else {
+    sw.running = true;
+    sw.startedAt = now;
+    state.floatHidden = false;
+  }
+  commit();
+}
+
+function stopwatchReset() {
+  state.stopwatch = { running: false, startedAt: 0, elapsedMs: 0 };
+  state.floatHidden = false;
+  commit();
+}
+
+function startCountdown(totalMs) {
+  const ms = Math.round(Number(totalMs));
+  if (!Number.isFinite(ms) || ms < 1000) return { ok: false, error: '请先设置至少 1 秒的倒计时时长。' };
+  if (ms > 24 * 3600 * 1000) return { ok: false, error: '倒计时最长 24 小时。' };
+  const now = Date.now();
+  state.countdown = { running: true, endAt: now + ms, remainingMs: ms, totalMs: ms, finishedAt: 0 };
+  state.floatHidden = false;
+  commit();
+  return { ok: true };
+}
+
+function countdownToggle() {
+  const cd = state.countdown;
+  const now = Date.now();
+  if (cd.running) {
+    const remaining = Math.max(0, cd.endAt - now);
+    if (remaining <= 0) {
+      cd.running = false;
+      cd.endAt = 0;
+      cd.remainingMs = 0;
+      cd.finishedAt = now;
+    } else {
+      cd.remainingMs = remaining;
+      cd.endAt = 0;
+      cd.running = false;
+    }
+    commit();
+  } else if (!cd.finishedAt && cd.remainingMs > 0) {
+    cd.running = true;
+    cd.endAt = now + cd.remainingMs;
+    state.floatHidden = false;
+    commit();
+  }
+}
+
+function countdownReset() {
+  state.countdown = { running: false, endAt: 0, remainingMs: 0, totalMs: 0, finishedAt: 0 };
+  state.floatHidden = false;
+  commit();
+}
+
+function floatMenuTemplate() {
+  if (!state) return [];
+  const sw = state.stopwatch || {};
+  const cd = state.countdown || {};
+  const swMs = stopwatchElapsedNow(sw);
+  const swActive = Boolean(sw.running || swMs > 0);
+  const cdFinished = Boolean(cd.finishedAt) && !cd.running;
+  const cdRemaining = countdownRemainingNow(cd);
+  const cdActive = Boolean(cd.running || cdRemaining > 0 || cdFinished);
+  const run = (fn) => () => {
+    enqueue(async () => {
+      const res = fn();
+      if (res && res.ok === false) notify('操作未完成', res.error || '操作失败', { force: false });
+    }).catch((error) => console.error('[float:menu]', error));
+  };
+  const items = [];
+  if (swActive) {
+    items.push({ label: sw.running ? '暂停计时' : '继续计时', click: run(stopwatchToggle) });
+    items.push({ label: '计时归零', click: run(stopwatchReset) });
+  }
+  if (cdActive) {
+    if (swActive) items.push({ type: 'separator' });
+    if (cdFinished) {
+      if (cd.totalMs >= 1000) items.push({ label: '再来一次', click: run(() => startCountdown(cd.totalMs)) });
+      items.push({ label: '清除倒计时', click: run(countdownReset) });
+    } else {
+      items.push({ label: cd.running ? '暂停倒计时' : '继续倒计时', click: run(countdownToggle) });
+      items.push({ label: '重置倒计时', click: run(countdownReset) });
+    }
+  }
+  if (items.length > 0) items.push({ type: 'separator' });
+  items.push({
+    label: '隐藏悬浮球',
+    click: run(() => {
+      state.floatHidden = true;
+      commit();
+      return { ok: true };
+    }),
+  });
+  items.push({ label: '打开静刻', click: () => showWindow() });
+  return items;
+}
+
+let floatDragTimer = null;
+let floatDragOffset = null;
+
+function stopFloatDrag() {
+  if (floatDragTimer) {
+    clearInterval(floatDragTimer);
+    floatDragTimer = null;
+  }
+  floatDragOffset = null;
+}
+
+function handleFloatDrag(phase) {
+  if (!floatWindow || floatWindow.isDestroyed()) {
+    stopFloatDrag();
+    return;
+  }
+  if (phase === 'start') {
+    stopFloatDrag();
+    const cursor = screen.getCursorScreenPoint();
+    const [wx, wy] = floatWindow.getPosition();
+    floatDragOffset = { x: cursor.x - wx, y: cursor.y - wy, startedAt: Date.now() };
+    floatDragTimer = setInterval(() => {
+      if (!floatWindow || floatWindow.isDestroyed() || !floatDragOffset) {
+        stopFloatDrag();
+        return;
+      }
+      if (Date.now() - floatDragOffset.startedAt > 30000) {
+        stopFloatDrag();
+        return;
+      }
+      const p = screen.getCursorScreenPoint();
+      floatWindow.setBounds({
+        x: Math.round(p.x - floatDragOffset.x),
+        y: Math.round(p.y - floatDragOffset.y),
+        width: 104,
+        height: 104,
+      });
+    }, 16);
+  } else if (phase === 'end') {
+    stopFloatDrag();
+  }
+}
+
+function settleCountdown(now = Date.now()) {
+  const cd = state && state.countdown;
+  if (!cd || !cd.running || !cd.endAt || now < cd.endAt) return false;
+  cd.running = false;
+  cd.endAt = 0;
+  cd.remainingMs = 0;
+  cd.finishedAt = now;
+  return true;
+}
+
+function notifyCountdownDone() {
+  notify('静刻 · 定时器', '倒计时结束。', { force: false });
+}
+
+function armCountdownTimer() {
+  if (countdownTimer) {
+    clearTimeout(countdownTimer);
+    countdownTimer = null;
+  }
+  if (!state || !state.countdown || !state.countdown.running || !state.countdown.endAt) return;
+  const delay = Math.max(20, Math.min(state.countdown.endAt - Date.now() + 20, 0x7ffffffe));
+  countdownTimer = setTimeout(() => {
+    countdownTimer = null;
+    enqueue(async () => {
+      if (settleCountdown(Date.now())) {
+        commit();
+        notifyCountdownDone();
+      } else {
+        armCountdownTimer();
+      }
+    }).catch((error) => {
+      console.error('[countdown]', error);
+      armCountdownTimer();
+    });
+  }, delay);
+}
+
+function ensureFloatWindow() {
+  if (floatWindow && !floatWindow.isDestroyed()) return floatWindow;
+  const area = screen.getPrimaryDisplay().workArea;
+  floatWindow = new BrowserWindow({
+    width: 104,
+    height: 104,
+    x: area.x + area.width - 124,
+    y: area.y + area.height - 172,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: false,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    focusable: false,
+    hasShadow: false,
+    show: false,
+    title: '静刻计时',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+      backgroundThrottling: false,
+    },
+  });
+  floatWindow.setAlwaysOnTop(true, 'screen-saver');
+  floatWindow.setMenuBarVisibility(false);
+  floatWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  floatWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+  floatWindow.webContents.once('did-finish-load', () => {
+    if (!floatWindow || floatWindow.isDestroyed()) return;
+    sendFloatState();
+    if (floatVisible()) floatWindow.showInactive();
+  });
+  floatWindow.on('closed', () => {
+    stopFloatDrag();
+    floatWindow = null;
+  });
+  floatWindow.loadFile(path.join(__dirname, '..', 'renderer', 'float.html'));
+  return floatWindow;
+}
+
+function sendFloatState() {
+  if (!floatWindow || floatWindow.isDestroyed() || floatWindow.webContents.isDestroyed()) return;
+  floatWindow.webContents.send('float:state', publicState());
+}
+
+function updateFloatWindow() {
+  if (!state) return;
+  if (!floatVisible()) {
+    if (floatWindow && !floatWindow.isDestroyed() && floatWindow.isVisible()) floatWindow.hide();
+    return;
+  }
+  const win = ensureFloatWindow();
+  if (!win.webContents.isLoading()) {
+    sendFloatState();
+    if (!win.isVisible()) win.showInactive();
+  }
+}
+
 async function tick() {
   const now = Date.now();
   let changed = false;
+  let countdownDone = false;
+
+  if (settleCountdown(now)) {
+    changed = true;
+    countdownDone = true;
+  }
 
   // Focus cycle transitions first (they may restore or mute audio), then the
   // regular restore sessions, keep-awake expiry and delayed quick actions.
@@ -1038,8 +1362,12 @@ async function tick() {
     }
   }
 
-  if (changed) commit();
-  else armScheduler();
+  if (changed) {
+    commit();
+    if (countdownDone) notifyCountdownDone();
+  } else {
+    armScheduler();
+  }
 }
 
 function requestTick() {
@@ -1096,8 +1424,8 @@ function armScheduler() {
 /* App icon, tray, window                                              */
 /* ------------------------------------------------------------------ */
 
-function trayImage(muted) {
-  const base = muted ? 'tray-muted' : 'tray';
+function trayImage(gray) {
+  const base = gray ? 'tray-muted' : 'tray';
   try {
     const image = nativeImage.createEmpty();
     image.addRepresentation({
@@ -1127,7 +1455,10 @@ function refreshTray() {
   const awake = state.awakeSession;
   const clockOf = (ts) => formatClock(new Date(ts).getHours(), new Date(ts).getMinutes());
 
-  tray.setImage(trayImage(audio.muted));
+  // Tray icon reflects whether any task is running: coloured when a session,
+  // focus cycle, keep-awake, delayed action, stopwatch or countdown is active;
+  // grey when the app is idle.
+  tray.setImage(trayImage(!hasActiveTask()));
 
   let tooltip = APP_TITLE;
   if (focus) {
@@ -1136,6 +1467,10 @@ function refreshTray() {
     tooltip += ` · 自动恢复 ${clockOf(active.endAt)}`;
   } else if (awake) {
     tooltip += ` · 保持唤醒至 ${clockOf(awake.endAt)}`;
+  } else if (state.countdown && state.countdown.running && state.countdown.endAt) {
+    tooltip += ` · 倒计时至 ${clockOf(state.countdown.endAt)}`;
+  } else if (state.stopwatch && (state.stopwatch.running || state.stopwatch.elapsedMs > 0)) {
+    tooltip += ' · 计时中';
   } else if (next) {
     tooltip += ` · 下次 ${formatClock(next.hour, next.minute)} ${next.name}`;
   } else {
@@ -1211,7 +1546,7 @@ function refreshTray() {
 
 function createTray() {
   try {
-    tray = new Tray(trayImage(false));
+    tray = new Tray(trayImage(!hasActiveTask()));
     tray.setToolTip(APP_TITLE);
     tray.on('click', () => showWindow());
     tray.on('double-click', () => showWindow());
@@ -1376,6 +1711,137 @@ function applyAutoLaunch(enabled) {
   } catch (error) {
     console.error('[auto-launch]', error);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Global hotkeys (custom mute / unmute)                               */
+/* ------------------------------------------------------------------ */
+
+const HOTKEY_MODIFIERS = new Map([
+  ['ctrl', 'Ctrl'],
+  ['control', 'Ctrl'],
+  ['alt', 'Alt'],
+  ['option', 'Alt'],
+  ['shift', 'Shift'],
+]);
+
+function normalizeHotkey(input) {
+  if (typeof input !== 'string') return { ok: false, error: '快捷键格式不正确。' };
+  const raw = input.trim();
+  if (!raw) return { ok: true, accelerator: '' };
+  if (raw.length > 40) return { ok: false, error: '快捷键太长了。' };
+  const parts = raw.split('+').map((part) => part.trim()).filter(Boolean);
+  const mods = new Set();
+  let key = '';
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    if (HOTKEY_MODIFIERS.has(lower)) {
+      mods.add(HOTKEY_MODIFIERS.get(lower));
+      continue;
+    }
+    let canonical = '';
+    if (/^[a-z]$/i.test(part)) canonical = part.toUpperCase();
+    else if (/^[0-9]$/.test(part)) canonical = part;
+    else if (/^f([1-9]|1[0-9]|2[0-4])$/i.test(part)) canonical = part.toUpperCase();
+    else if (lower === 'space') canonical = 'Space';
+    if (!canonical || key) return { ok: false, error: '快捷键只能包含 Ctrl / Alt / Shift 与一个字母、数字或 F1–F24。' };
+    key = canonical;
+  }
+  if (!key) return { ok: false, error: '快捷键需要包含一个按键。' };
+  const isFunctionKey = /^F([1-9]|1[0-9]|2[0-4])$/.test(key);
+  if (!isFunctionKey && !mods.has('Ctrl') && !mods.has('Alt')) {
+    return { ok: false, error: '快捷键至少需要包含 Ctrl 或 Alt（或单独使用 F1–F24）。' };
+  }
+  const ordered = ['Ctrl', 'Alt', 'Shift'].filter((mod) => mods.has(mod));
+  return { ok: true, accelerator: [...ordered, key].join('+') };
+}
+
+function unregisterHotkeyKind(kind) {
+  const current = registeredHotkeys[kind];
+  if (current) {
+    try {
+      globalShortcut.unregister(current);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  registeredHotkeys[kind] = null;
+}
+
+function tryRegisterHotkey(kind, accelerator) {
+  if (!accelerator) {
+    hotkeyStatus[kind] = { registered: false, accelerator: '', error: null };
+    return { ok: true };
+  }
+  let registered = false;
+  let failure = null;
+  try {
+    registered = globalShortcut.register(accelerator, () => {
+      enqueue(() => applyHotkeyAction(kind)).catch((error) => console.error('[hotkey]', error));
+    });
+  } catch (error) {
+    failure = error && error.message ? error.message : null;
+  }
+  if (!registered) {
+    return { ok: false, error: failure || '快捷键已被其他程序占用，或系统不允许。' };
+  }
+  registeredHotkeys[kind] = accelerator;
+  hotkeyStatus[kind] = { registered: true, accelerator, error: null };
+  return { ok: true };
+}
+
+function applyConfiguredHotkeys() {
+  const configured = { ...DEFAULT_HOTKEYS, ...(state.settings.hotkeys || {}) };
+  state.settings.hotkeys = configured;
+  for (const kind of HOTKEY_KINDS) unregisterHotkeyKind(kind);
+  for (const kind of HOTKEY_KINDS) {
+    const normalized = normalizeHotkey(configured[kind] || '');
+    if (!normalized.ok) {
+      hotkeyStatus[kind] = { registered: false, accelerator: configured[kind] || '', error: normalized.error };
+      continue;
+    }
+    const accelerator = normalized.accelerator;
+    if (!accelerator) {
+      hotkeyStatus[kind] = { registered: false, accelerator: '', error: null };
+      continue;
+    }
+    const other = kind === 'mute' ? 'unmute' : 'mute';
+    const otherNormalized = normalizeHotkey(configured[other] || '');
+    if (otherNormalized.ok && otherNormalized.accelerator === accelerator) {
+      hotkeyStatus[kind] = { registered: false, accelerator, error: '与另一项快捷键重复' };
+      continue;
+    }
+    const attempt = tryRegisterHotkey(kind, accelerator);
+    if (!attempt.ok) {
+      hotkeyStatus[kind] = { registered: false, accelerator, error: attempt.error };
+    }
+  }
+}
+
+function applyHotkeyChange(kind, accelerator) {
+  const previous = state.settings.hotkeys[kind] || '';
+  const previousStatus = { ...hotkeyStatus[kind] };
+  unregisterHotkeyKind(kind);
+  const attempt = tryRegisterHotkey(kind, accelerator);
+  if (attempt.ok) return { ok: true };
+  // Roll back to the previously working shortcut when the new one is unavailable.
+  if (previous && previous !== accelerator) {
+    const restored = tryRegisterHotkey(kind, previous);
+    if (!restored.ok) hotkeyStatus[kind] = { registered: false, accelerator: previous, error: previousStatus.error || restored.error };
+  } else {
+    hotkeyStatus[kind] = previousStatus;
+  }
+  return { ok: false, error: attempt.error };
+}
+
+async function applyHotkeyAction(kind) {
+  const res = await runHelper([kind === 'mute' ? 'mute' : 'unmute']);
+  if (res.ok) {
+    applyAudioResult(res);
+  } else {
+    audio = { ...audio, ok: false, error: res.error || '音频服务暂时不可用', updatedAt: Date.now() };
+  }
+  commit();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1777,6 +2243,141 @@ function registerIpc() {
     })
   );
 
+  handle('hotkeys:set', (payload) =>
+    enqueue(async () => {
+      const input = payload && typeof payload === 'object' ? payload : {};
+      const kind = HOTKEY_KINDS.includes(input.kind) ? input.kind : null;
+      if (!kind) return { ok: false, error: '快捷键类型不正确。' };
+      const normalized = normalizeHotkey(input.accelerator);
+      if (!normalized.ok) return normalized;
+      const accelerator = normalized.accelerator;
+      const other = kind === 'mute' ? 'unmute' : 'mute';
+      const otherNormalized = normalizeHotkey(state.settings.hotkeys[other] || '');
+      if (accelerator && otherNormalized.ok && otherNormalized.accelerator === accelerator) {
+        return { ok: false, error: '这个快捷键已经分配给另一项操作，请换一个。' };
+      }
+      const previous = state.settings.hotkeys[kind] || '';
+      if (previous === accelerator && hotkeyStatus[kind].registered === Boolean(accelerator)) {
+        return {
+          ok: true,
+          state: publicState(),
+          message: accelerator ? '快捷键没有变化。' : '快捷键已清除。',
+        };
+      }
+      const result = applyHotkeyChange(kind, accelerator);
+      if (!result.ok) {
+        broadcast();
+        return { ok: false, error: `${result.error}请换一个组合。`, state: publicState() };
+      }
+      state.settings.hotkeys[kind] = accelerator;
+      commit();
+      return {
+        ok: true,
+        state: publicState(),
+        message: accelerator ? '快捷键已更新。' : '快捷键已清除。',
+      };
+    })
+  );
+
+  handle('timer:stopwatch', (payload) =>
+    enqueue(async () => {
+      const action = payload && payload.action;
+      const sw = state.stopwatch;
+      const now = Date.now();
+      if (action === 'start' || action === 'resume') {
+        if (!sw.running) {
+          sw.running = true;
+          sw.startedAt = now;
+          state.floatHidden = false;
+          commit();
+        }
+        return { ok: true, state: publicState() };
+      }
+      if (action === 'pause') {
+        if (sw.running) {
+          sw.elapsedMs = stopwatchElapsedNow(sw, now);
+          sw.startedAt = 0;
+          sw.running = false;
+          commit();
+        }
+        return { ok: true, state: publicState() };
+      }
+      if (action === 'reset') {
+        state.stopwatch = { running: false, startedAt: 0, elapsedMs: 0 };
+        state.floatHidden = false;
+        commit();
+        return { ok: true, state: publicState() };
+      }
+      return { ok: false, error: '计时器操作不支持。' };
+    })
+  );
+
+  handle('timer:countdown', (payload) =>
+    enqueue(async () => {
+      const action = payload && payload.action;
+      const cd = state.countdown;
+      const now = Date.now();
+      if (action === 'start') {
+        const started = startCountdown(payload && payload.totalMs);
+        if (!started.ok) return started;
+        return { ok: true, state: publicState() };
+      }
+      if (action === 'pause') {
+        if (cd.running) {
+          const remaining = Math.max(0, cd.endAt - now);
+          if (remaining <= 0) {
+            cd.running = false;
+            cd.endAt = 0;
+            cd.remainingMs = 0;
+            cd.finishedAt = now;
+          } else {
+            cd.remainingMs = remaining;
+            cd.endAt = 0;
+            cd.running = false;
+          }
+          commit();
+        }
+        return { ok: true, state: publicState() };
+      }
+      if (action === 'resume') {
+        if (!cd.running && !cd.finishedAt && cd.remainingMs > 0) {
+          cd.running = true;
+          cd.endAt = now + cd.remainingMs;
+          state.floatHidden = false;
+          commit();
+        }
+        return { ok: true, state: publicState() };
+      }
+      if (action === 'reset') {
+        state.countdown = { running: false, endAt: 0, remainingMs: 0, totalMs: 0, finishedAt: 0 };
+        state.floatHidden = false;
+        commit();
+        return { ok: true, state: publicState() };
+      }
+      return { ok: false, error: '定时器操作不支持。' };
+    })
+  );
+
+  handle('float:set-hidden', (hidden) => {
+    state.floatHidden = Boolean(hidden);
+    commit();
+    return { ok: true, state: publicState() };
+  });
+
+  ipcMain.handle('float:menu', (event) => {
+    if (!floatWindow || floatWindow.isDestroyed() || event.sender !== floatWindow.webContents) {
+      return { ok: false, error: '未授权的调用来源。' };
+    }
+    const menu = Menu.buildFromTemplate(floatMenuTemplate());
+    menu.popup({ window: floatWindow });
+    return { ok: true };
+  });
+
+  ipcMain.on('float:drag', (event, phase) => {
+    if (!floatWindow || floatWindow.isDestroyed() || event.sender !== floatWindow.webContents) return;
+    handleFloatDrag(phase === 'end' ? 'end' : 'start');
+  });
+
   handle('window:minimize', () => {
     if (mainWindow) mainWindow.minimize();
     return { ok: true };
@@ -1828,14 +2429,18 @@ if (!app.requestSingleInstanceLock()) {
     initState();
     applyAutoLaunch(state.settings.launchAtLogin);
     resumeAwakeBlocker();
+    applyConfiguredHotkeys();
     registerIpc();
     createWindow();
     createTray();
+    armCountdownTimer();
+    updateFloatWindow();
 
     await enqueue(async () => {
       await refreshAudio();
     });
     refreshTray();
+    updateFloatWindow();
 
     // Catch up anything that became due while the PC was off, then arm one
     // event-driven timer for the next boundary (no polling loop). The first
@@ -1861,12 +2466,26 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    try {
+      globalShortcut.unregisterAll();
+    } catch (_) {
+      /* ignore */
+    }
     stopPowerBlocker();
     clearTimeout(resizeSaveTimer);
     rememberWindowSize();
     if (tickTimer) {
       clearTimeout(tickTimer);
       tickTimer = null;
+    }
+    if (countdownTimer) {
+      clearTimeout(countdownTimer);
+      countdownTimer = null;
+    }
+    stopFloatDrag();
+    if (floatWindow && !floatWindow.isDestroyed()) {
+      floatWindow.destroy();
+      floatWindow = null;
     }
   });
 

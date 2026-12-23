@@ -8,7 +8,7 @@ import { _electron as electron } from 'playwright-core';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
@@ -31,6 +31,14 @@ function restoreBaseline(audio) {
 }
 function logStep(label) {
   console.log(`  ✓ ${label}`);
+}
+function sendKeys(sequence) {
+  const res = spawnSync(
+    'powershell',
+    ['-NoProfile', '-Command', `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${sequence}')`],
+    { encoding: 'utf8', windowsHide: true }
+  );
+  if (res.status !== 0) throw new Error(`SendKeys failed: ${res.stderr || res.status}`);
 }
 const pad2 = (n) => String(n).padStart(2, '0');
 const dateKey = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
@@ -297,6 +305,195 @@ try {
     logStep('report card rendered with accumulated quiet/focus stats; reminders setting persisted');
   });
 
+  await test('global mute/unmute hotkeys can be recorded, triggered in background and cleared', async () => {
+    // Settings page is active from the previous step.
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v111-hotkeys.png') });
+    let boot = await win.evaluate(() => window.quietime.bootstrap());
+    assert.equal(boot.state.settings.hotkeys.mute, 'Ctrl+Alt+M');
+    assert.equal(boot.state.settings.hotkeys.unmute, 'Ctrl+Alt+U');
+    assert.equal(boot.state.hotkeyStatus.mute.registered, true);
+    assert.equal(boot.state.hotkeyStatus.unmute.registered, true);
+
+    // Record a new shortcut through the UI capture flow.
+    await win.click('[data-action="hotkey-record"][data-kind="mute"]');
+    await win.waitForSelector('.hotkey-row.is-recording');
+    await win.keyboard.press('a'); // invalid: no modifier
+    await win.waitForTimeout(250);
+    assert.match(await win.locator('.hotkey-row.is-recording .setting-desc').innerText(), /Ctrl 或 Alt/);
+    await win.keyboard.press('Control+Alt+Shift+F9');
+    await waitForData((d) => d.settings.hotkeys.mute === 'Ctrl+Alt+Shift+F9');
+    await win.waitForTimeout(350);
+
+    await win.click('[data-action="hotkey-record"][data-kind="unmute"]');
+    await win.waitForSelector('.hotkey-row.is-recording');
+    await win.keyboard.press('Control+Alt+Shift+F10');
+    await waitForData((d) => d.settings.hotkeys.unmute === 'Ctrl+Alt+Shift+F10');
+    await win.waitForTimeout(350);
+
+    boot = await win.evaluate(() => window.quietime.bootstrap());
+    assert.equal(boot.state.hotkeyStatus.mute.registered, true);
+    assert.equal(boot.state.hotkeyStatus.mute.accelerator, 'Ctrl+Alt+Shift+F9');
+    assert.equal(boot.state.hotkeyStatus.unmute.registered, true);
+
+    // Duplicate and invalid accelerators are rejected.
+    const dup = await win.evaluate(() => window.quietime.setHotkey('unmute', 'Ctrl+Alt+Shift+F9'));
+    assert.equal(dup.ok, false);
+    assert.match(dup.error, /另一项|重复|已/);
+    const bad = await win.evaluate(() => window.quietime.setHotkey('mute', 'A'));
+    assert.equal(bad.ok, false);
+
+    // Global shortcuts must work while the window is in the background.
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].blur());
+    await win.waitForTimeout(250);
+    sendKeys('^%+{F9}');
+    await waitAudio((s) => s.muted === true);
+    sendKeys('^%+{F10}');
+    await waitAudio((s) => s.muted === false);
+    await app.evaluate(({ BrowserWindow }) => {
+      const w = BrowserWindow.getAllWindows()[0];
+      w.show();
+      w.focus();
+    });
+    await win.waitForTimeout(450);
+
+    // Clear both and confirm unregistering.
+    await win.click('[data-action="hotkey-clear"][data-kind="mute"]');
+    await waitForData((d) => d.settings.hotkeys.mute === '');
+    await win.waitForTimeout(300);
+    await win.click('[data-action="hotkey-clear"][data-kind="unmute"]');
+    await waitForData((d) => d.settings.hotkeys.unmute === '');
+    await win.waitForTimeout(300);
+    boot = await win.evaluate(() => window.quietime.bootstrap());
+    assert.equal(boot.state.hotkeyStatus.mute.registered, false);
+    assert.equal(boot.state.hotkeyStatus.unmute.registered, false);
+    assert.equal(await win.locator('#hotkeyCard .hotkey-unset').count(), 2);
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v111-hotkeys-empty.png') });
+    logStep('hotkeys recorded (Ctrl+Alt+Shift+F9/F10), fired while blurred, duplicates rejected, cleared');
+  });
+
+  await test('stopwatch and countdown float a desktop bubble, persist across restart and hide on reset', async () => {
+    const floatInfo = () =>
+      app.evaluate(({ BrowserWindow }) => {
+        const w = BrowserWindow.getAllWindows().find((item) => item.getTitle() === '静刻计时');
+        if (!w) return null;
+        return { visible: w.isVisible(), alwaysOnTop: w.isAlwaysOnTop() };
+      });
+
+    await win.click('[data-action="nav"][data-tab="timer"]');
+    await win.waitForTimeout(450);
+    assert.equal(await win.locator('.view.active').getAttribute('id'), 'view-timer');
+    assert.match(await win.locator('#stopwatchDisplay').innerText(), /^00:00:00$/);
+
+    // Stopwatch: start → floating bubble appears and ticks.
+    await win.click('[data-action="stopwatch-start"]');
+    await win.waitForTimeout(1300);
+    let data = readData();
+    assert.equal(data.stopwatch.running, true);
+    assert.match(await win.locator('#stopwatchDisplay').innerText(), /^00:00:0[1-2]$/);
+    let float = await floatInfo();
+    assert.ok(float && float.visible && float.alwaysOnTop, `floating bubble should be visible on top: ${JSON.stringify(float)}`);
+    const floatPage = app.windows().find((page) => page !== win);
+    assert.ok(floatPage, 'floating bubble page should exist');
+    await floatPage.waitForTimeout(300);
+    const bubble = await floatPage.evaluate(() => ({
+      mode: document.getElementById('ball')?.dataset.mode,
+      label: document.getElementById('singleLabel')?.textContent,
+      time: document.getElementById('singleTime')?.textContent,
+    }));
+    assert.equal(bubble.mode, 'stopwatch');
+    assert.equal(bubble.label, '计时');
+    assert.match(bubble.time, /^00:0[1-2]$/);
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v112-timer.png') });
+    await floatPage.screenshot({ path: path.join(shotsDir, 'e2e-v112-bubble.png'), omitBackground: true });
+
+    // The bubble's right-click menu opens through IPC; hide/show also works from the page.
+    const menuResult = await floatPage.evaluate(() => window.quietime.floatMenu());
+    assert.equal(menuResult.ok, true, JSON.stringify(menuResult));
+    await win.waitForTimeout(300);
+    sendKeys('{ESC}');
+    await win.waitForTimeout(300);
+    await win.click('[data-action="float-hide"]');
+    await win.waitForTimeout(450);
+    assert.equal(readData().floatHidden, true);
+    assert.equal((await floatInfo()).visible, false, 'hide hides the floating bubble');
+    await win.click('[data-action="float-show"]');
+    await win.waitForTimeout(450);
+    assert.equal(readData().floatHidden, false);
+    assert.equal((await floatInfo()).visible, true, 'show brings the floating bubble back');
+
+    // Pause keeps the elapsed time frozen; resume continues.
+    await win.click('[data-action="stopwatch-pause"]');
+    await win.waitForTimeout(350);
+    data = readData();
+    assert.equal(data.stopwatch.running, false);
+    assert.ok(data.stopwatch.elapsedMs >= 1000);
+    const pausedMs = data.stopwatch.elapsedMs;
+    await win.waitForTimeout(550);
+    assert.equal(readData().stopwatch.elapsedMs, pausedMs, 'paused stopwatch must not advance');
+    assert.equal((await floatPage.evaluate(() => document.getElementById('ball')?.dataset.mode)), 'stopwatch-paused');
+    await win.click('[data-action="stopwatch-start"]');
+    await win.waitForTimeout(700);
+    assert.equal(readData().stopwatch.running, true);
+    await win.click('[data-action="stopwatch-reset"]');
+    await win.waitForTimeout(450);
+    data = readData();
+    assert.equal(data.stopwatch.running, false);
+    assert.equal(data.stopwatch.elapsedMs, 0);
+    assert.equal((await floatInfo()).visible, false, 'bubble hides after stopwatch reset');
+
+    // Countdown: set 2 seconds, bubble shows remaining time, finishes and announces time up.
+    await win.fill('#cdHours', '0');
+    await win.fill('#cdMinutes', '0');
+    await win.fill('#cdSeconds', '2');
+    await win.click('[data-action="countdown-start"]');
+    await win.waitForTimeout(400);
+    data = readData();
+    assert.equal(data.countdown.running, true);
+    assert.equal(data.countdown.remainingMs, 2000);
+    assert.match(await win.locator('#countdownDisplay').innerText(), /^00:00:0[1-2]$/);
+    await win.waitForTimeout(2200);
+    data = await waitForData((d) => d.countdown.finishedAt > 0 && !d.countdown.running, 4000);
+    assert.equal(data.countdown.remainingMs, 0);
+    assert.match(await win.locator('#countdownCard').innerText(), /时间到/);
+    assert.equal(await win.locator('#countdownDisplay').innerText(), '00:00:00');
+    float = await floatInfo();
+    assert.equal(float.visible, true, 'bubble stays visible with time-up state until reset');
+    const floatPage2 = app.windows().find((page) => page !== win);
+    await floatPage2.waitForTimeout(250);
+    const finishedBubble = await floatPage2.evaluate(() => ({
+      mode: document.getElementById('ball')?.dataset.mode,
+      label: document.getElementById('singleLabel')?.textContent,
+      time: document.getElementById('singleTime')?.textContent,
+    }));
+    assert.equal(finishedBubble.mode, 'finished');
+    assert.equal(finishedBubble.label, '时间到');
+    assert.equal(finishedBubble.time, '00:00');
+    await floatPage2.screenshot({ path: path.join(shotsDir, 'e2e-v112-bubble-done.png'), omitBackground: true });
+    await win.click('[data-action="countdown-reset"]');
+    await win.waitForTimeout(400);
+    assert.equal(readData().countdown.finishedAt, 0);
+    assert.equal((await floatInfo()).visible, false);
+
+    // A running stopwatch survives an app restart and re-shows its bubble on launch.
+    await win.click('[data-action="stopwatch-start"]');
+    await win.waitForTimeout(650);
+    await close();
+    await launch();
+    await win.waitForTimeout(900);
+    data = readData();
+    assert.equal(data.stopwatch.running, true, 'stopwatch keeps running across restart');
+    float = await floatInfo();
+    assert.ok(float && float.visible, 'bubble should reappear on launch when a stopwatch is running');
+    assert.equal(await win.locator('.view.active').getAttribute('id'), 'view-home');
+    await win.evaluate(() => window.quietime.stopwatch('reset'));
+    await win.waitForTimeout(500);
+    data = readData();
+    assert.equal(data.stopwatch.running, false);
+    assert.equal(data.stopwatch.elapsedMs, 0);
+    assert.equal((await floatInfo()).visible, false);
+    logStep('stopwatch + 2s countdown drive the floating bubble; pause/reset/time-up work; running stopwatch restored after restart');
+  });
+
   assert.deepEqual(pageErrors, [], 'no page errors in main v1.1 profile');
   await close();
 
@@ -305,6 +502,8 @@ try {
   await launch();
 
   await test('new repeat rules save from the editor and via API', async () => {
+    await win.click('[data-action="nav"][data-tab="schedules"]');
+    await win.waitForTimeout(400);
     const workday = await win.evaluate(() =>
       window.quietime.createSchedule({
         name: '工作日校准',

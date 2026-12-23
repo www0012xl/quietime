@@ -1,0 +1,125 @@
+:root {
+  --font: "SF Pro Display", "SF Pro Text", "Segoe UI Variable Display", "Segoe UI Variable Text",
+    "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+  font-family: var(--font);
+  user-select: none;
+}
+
+body {
+  display: grid;
+  place-items: center;
+}
+
+.ball {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 92px;
+  height: 92px;
+  border: 2px solid rgba(255, 255, 255, 0.24);
+  border-radius: 50%;
+  background: linear-gradient(150deg, #343f62 0%, #1b2238 55%, #12172a 100%);
+  box-shadow: 0 5px 16px rgba(9, 13, 26, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  color: #fff;
+  cursor: grab;
+  touch-action: none;
+}
+
+.ball:active {
+  cursor: grabbing;
+}
+
+.ball[data-mode="stopwatch"],
+.ball[data-mode="stopwatch-paused"] {
+  border-color: rgba(10, 132, 255, 0.95);
+}
+
+.ball[data-mode="countdown"],
+.ball[data-mode="countdown-paused"] {
+  border-color: rgba(255, 159, 10, 0.95);
+}
+
+.ball[data-finished="true"] {
+  border-color: rgba(255, 69, 58, 0.95);
+  background: linear-gradient(150deg, #5c2a31 0%, #35171d 58%, #231015 100%);
+}
+
+.ball[data-mode="stopwatch-paused"],
+.ball[data-mode="countdown-paused"] {
+  opacity: 0.9;
+}
+
+.single {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 0 4px;
+}
+
+.label {
+  max-width: 78px;
+  overflow: hidden;
+  font-size: 9.5px;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.time {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+}
+
+.dual {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 0 4px;
+}
+
+.dual[hidden],
+.single[hidden] {
+  display: none;
+}
+
+.dual-row {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.dual-row span {
+  font-size: 8.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.66);
+}
+
+.dual-row b {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}

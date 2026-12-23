@@ -67,13 +67,28 @@ try {
   app = await electron.launch({ args: ['.'], cwd: root, env, timeout: 30000 });
   win = await app.firstWindow({ timeout: 20000 });
   await win.waitForTimeout(1700);
-  assert.equal(await win.locator('.schedule-card').count(), 4);
+  // Fresh launch opens the new home page (hero + quick timers only).
+  assert.equal(await win.locator('.view.active').getAttribute('id'), 'view-home');
+  assert.equal(await win.locator('#view-home.active #quickPanel').count(), 1);
+  assert.equal(await win.locator('#view-home.active .schedule-card').count(), 0);
+  await win.screenshot({ path: path.join(shotsDir, 'home.png') });
 
+  // Toggle once and capture the opposite audio state, then toggle back.
+  await win.click('.hero [data-action="hero-mute"]');
+  await win.waitForTimeout(1000);
+  const altName = initial.muted ? 'home-unmuted.png' : 'home-muted.png';
+  await win.screenshot({ path: path.join(shotsDir, altName) });
+  await win.click('.hero [data-action="hero-mute"]');
+  await win.waitForTimeout(900);
+
+  // Schedules live on their own page.
+  await win.click('[data-action="nav"][data-tab="schedules"]');
+  await win.waitForTimeout(500);
+  assert.equal(await win.locator('.schedule-card').count(), 4);
   await win.screenshot({ path: path.join(shotsDir, 'schedules.png') });
 
-  // Right-click menu on the first schedule card (scroll it into view first:
-  // the quick-timer card now sits above the list).
-  const firstCard = win.locator('.schedule-card').first();
+  // Right-click menu on the first schedule card.
+  const firstCard = win.locator('#view-schedules .schedule-card').first();
   await firstCard.evaluate((el) => el.scrollIntoView({ block: 'center' }));
   await win.waitForTimeout(220);
   const menuBox = await firstCard.boundingBox();
@@ -83,18 +98,6 @@ try {
   await win.screenshot({ path: path.join(shotsDir, 'context-menu.png') });
   await win.keyboard.press('Escape');
   await win.waitForTimeout(350);
-  await win.evaluate(() => {
-    document.querySelector('#main').scrollTop = 0;
-  });
-  await win.waitForTimeout(260);
-
-  // Toggle once and capture the opposite audio state, then toggle back.
-  await win.click('.hero [data-action="hero-mute"]');
-  await win.waitForTimeout(1000);
-  const altName = initial.muted ? 'schedules-unmuted.png' : 'schedules-muted.png';
-  await win.screenshot({ path: path.join(shotsDir, altName) });
-  await win.click('.hero [data-action="hero-mute"]');
-  await win.waitForTimeout(900);
 
   await win.click('[data-action="nav"][data-tab="templates"]');
   await win.waitForTimeout(550);
@@ -103,6 +106,13 @@ try {
   await win.click('[data-action="nav"][data-tab="settings"]');
   await win.waitForTimeout(550);
   await win.screenshot({ path: path.join(shotsDir, 'settings.png') });
+  await win.evaluate(() => {
+    const main = document.querySelector('#main');
+    const card = document.querySelector('#hotkeyCard');
+    main.scrollTop = Math.max(0, card.offsetTop - 150);
+  });
+  await win.waitForTimeout(450);
+  await win.screenshot({ path: path.join(shotsDir, 'hotkeys.png') });
   await win.evaluate(() => {
     const main = document.querySelector('#main');
     main.scrollTop = main.scrollHeight;

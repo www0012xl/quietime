@@ -201,13 +201,16 @@ try {
     });
     const dom = await win.evaluate(() => {
       const main = document.querySelector('#main');
+      const active = document.querySelector('.view.active');
       return {
         title: document.title,
-        activeView: document.querySelector('.view.active')?.id,
+        activeView: active?.id,
         sheetOpen: Boolean(document.querySelector('.sheet-layer')),
-        emptyVisible: Boolean(document.querySelector('.empty')),
-        quickPanel: Boolean(document.querySelector('#quickPanel')),
-        heroTitle: document.querySelector('.hero-title')?.textContent,
+        emptyVisible: Boolean(active?.querySelector('.empty')),
+        quickPanel: Boolean(active?.querySelector('#quickPanel')),
+        hero: Boolean(active?.querySelector('.hero')),
+        cardCount: active?.querySelectorAll('.schedule-card').length || 0,
+        heroTitle: active?.querySelector('.hero-title')?.textContent,
         scrollHeight: main.scrollHeight,
         clientHeight: main.clientHeight,
         viewport: [innerWidth, innerHeight],
@@ -215,12 +218,14 @@ try {
     });
     console.log('  window:', JSON.stringify(facts.bounds), 'workArea:', JSON.stringify(facts.workArea), 'viewport:', dom.viewport);
     assert.equal(dom.title, '静刻');
-    assert.equal(dom.activeView, 'view-schedules');
+    assert.equal(dom.activeView, 'view-home');
     assert.equal(dom.sheetOpen, false, 'no editor/new-schedule sheet may open on launch');
-    assert.equal(dom.emptyVisible, true);
+    assert.equal(dom.emptyVisible, false, 'home page no longer mixes the schedule list');
+    assert.equal(dom.cardCount, 0, 'home page shows only the hero card and quick timers');
     assert.equal(dom.quickPanel, true, 'quick timer panel is visible on the home page');
+    assert.equal(dom.hero, true, 'hero status card is visible on the home page');
     assert.equal(dom.heroTitle, initial.muted ? '此刻，万籁俱寂' : '声音已开启');
-    assert.equal(facts.version, '1.1.0');
+    assert.equal(facts.version, '1.2.0');
     // Default size must be clearly smaller than the full work area: 1080×720-ish with visible margins.
     const { bounds, workArea } = facts;
     assert.ok(bounds.width <= 1088 && bounds.width >= 1060, `unexpected default width ${bounds.width}`);
@@ -231,7 +236,33 @@ try {
     const cy = workArea.y + (workArea.height - bounds.height) / 2;
     assert.ok(Math.abs(bounds.x - cx) <= 5, `window not horizontally centered: x=${bounds.x}, expected≈${cx}`);
     assert.ok(Math.abs(bounds.y - cy) <= 5, `window not vertically centered: y=${bounds.y}, expected≈${cy}`);
-    logStep(`home only (no sheet), window ${bounds.width}×${bounds.height} centered at (${bounds.x}, ${bounds.y}), quick panel present, page height ${dom.scrollHeight}/${dom.clientHeight}`);
+    assert.ok(dom.scrollHeight <= dom.clientHeight + 1, `home page should fit without scrolling: ${dom.scrollHeight}/${dom.clientHeight}`);
+    logStep(`home page (hero + quick panel, no schedule list), window ${bounds.width}×${bounds.height} centered, page ${dom.scrollHeight}/${dom.clientHeight}`);
+
+    // Schedules live on their own page with the + button and list/empty state.
+    await win.click('[data-action="nav"][data-tab="schedules"]');
+    await win.waitForTimeout(450);
+    const listPage = await win.evaluate(() => {
+      const active = document.querySelector('.view.active');
+      return {
+        view: active?.id,
+        quickPanel: Boolean(active?.querySelector('#quickPanel')),
+        hero: Boolean(active?.querySelector('.hero')),
+        addBtn: Boolean(active?.querySelector('.add-btn')),
+        empty: Boolean(active?.querySelector('.empty')),
+        title: active?.querySelector('.page-title')?.textContent,
+      };
+    });
+    assert.equal(listPage.view, 'view-schedules');
+    assert.equal(listPage.quickPanel, false, 'schedules page should not repeat the quick timer card');
+    assert.equal(listPage.hero, false, 'schedules page should not repeat the hero card');
+    assert.equal(listPage.addBtn, true);
+    assert.equal(listPage.empty, true);
+    assert.equal(listPage.title, '日程');
+    await win.click('[data-action="nav"][data-tab="home"]');
+    await win.waitForTimeout(400);
+    assert.equal(await win.locator('#view-home.active .hero').count(), 1);
+    logStep('schedule list and + button live on a separate 日程 page');
   });
 
   await test('hero mute button controls real Windows audio and plays a state-swap animation', async () => {
@@ -355,6 +386,8 @@ try {
   await launch();
 
   await test('new schedule editor validates, saves custom repeat and duration', async () => {
+    await win.click('[data-action="nav"][data-tab="schedules"]');
+    await win.waitForTimeout(400);
     await win.click('#view-schedules .add-btn');
     await win.waitForSelector('.sheet-layer');
     await win.waitForTimeout(400);
@@ -511,10 +544,11 @@ try {
     await win.waitForTimeout(400);
     const beforeRun = Date.now();
     await win.click('#runNowBtn');
-    const during = await waitAudio((s) => s.muted === false && Math.abs(s.volume - 65) <= 1);
+    const during =     await waitAudio((s) => s.muted === false && Math.abs(s.volume - 65) <= 1);
     assert.equal(during.muted, false);
-    await win.waitForFunction(() => document.querySelector('.hero-desc')?.textContent.includes('音量试跑'), null, { timeout: 4000 });
-
+    await win.keyboard.press('Escape');
+    await win.waitForSelector('.sheet-layer', { state: 'detached', timeout: 3000 }).catch(() => {});
+    await win.waitForTimeout(300);
     let data = readData();
     assert.equal(data.sessions.length, 1);
     assert.equal(data.sessions[0].label, '音量试跑');
@@ -522,12 +556,22 @@ try {
     assert.equal(data.baseline.volume, initial.volume);
     const expectedEnd = beforeRun + 120 * 60000;
     assert.ok(Math.abs(data.sessions[0].endAt - expectedEnd) < 8000, 'run-now session should last 120 minutes');
+    await win.waitForFunction(
+      () => {
+        const card = document.querySelector('#view-schedules .schedule-card');
+        return card && card.textContent.includes('音量试跑') && card.textContent.includes('进行中');
+      },
+      null,
+      { timeout: 4000 }
+    );
+    // The hero lives on the home page; the schedule list stays on its own page.
+    await win.click('[data-action="nav"][data-tab="home"]');
+    await win.waitForTimeout(500);
+    await win.waitForFunction(() => document.querySelector('.hero-desc')?.textContent.includes('音量试跑'), null, { timeout: 4000 });
     assert.match(await win.locator('.hero-desc').innerText(), /「音量试跑」进行中/);
-    assert.match(await win.locator('.schedule-card', { hasText: '音量试跑' }).innerText(), /进行中/);
+    assert.match(await win.locator('#activeBox').innerText(), /音量试跑/);
     logStep('run-now set Windows audio to 65% (unmuted) and created a 120-minute restore session');
 
-    await win.keyboard.press('Escape');
-    await win.waitForTimeout(450);
     await win.screenshot({ path: path.join(shotsDir, 'e2e-session.png') });
 
     await close();
@@ -655,6 +699,8 @@ try {
   await launch();
 
   await test('time wheel can be dragged with the mouse, snaps, and saves the dragged time', async () => {
+    await win.click('[data-action="nav"][data-tab="schedules"]');
+    await win.waitForTimeout(400);
     await win.click('#view-schedules .add-btn');
     await win.waitForSelector('.sheet-layer');
     await win.waitForTimeout(500);
@@ -878,7 +924,11 @@ try {
     data = readData();
     assert.equal(data.sessions.length, 1);
     assert.equal(data.sessions[0].label, '滚轮日程 副本');
+    await win.click('[data-action="nav"][data-tab="home"]');
+    await win.waitForTimeout(450);
     await win.waitForFunction(() => document.querySelector('.hero-desc')?.textContent.includes('滚轮日程 副本'), null, { timeout: 4000 });
+    await win.click('[data-action="nav"][data-tab="schedules"]');
+    await win.waitForTimeout(450);
     logStep('menu run-now applied volume 42% (unmuted) and created a restore session');
 
     // Non-audio schedules do not offer run-now.
@@ -954,6 +1004,8 @@ try {
     assert.equal(data.baseline.volume, initial.volume);
     await win.waitForFunction(() => document.querySelector('.hero-desc')?.textContent.includes('开机补执行校验'), null, { timeout: 4000 });
     assert.match(await win.locator('.hero-desc').innerText(), /进行中/);
+    await win.click('[data-action="nav"][data-tab="schedules"]');
+    await win.waitForTimeout(450);
     assert.match(await win.locator('.schedule-card').first().innerText(), /进行中/);
     await win.screenshot({ path: path.join(shotsDir, 'e2e-catchup.png') });
     logStep(`booted ${Math.round((Date.now() - catchStartMs) / 1000)}s into a 5-minute window: applied 42% immediately, restore stays at original start+5min`);

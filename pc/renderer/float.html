@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>静刻计时</title>
+    <link rel="stylesheet" href="float.css" />
+  </head>
+  <body>
+    <div id="ball" class="ball" data-mode="hidden" data-finished="false">
+      <div id="single" class="single">
+        <span class="label" id="singleLabel">计时</span>
+        <span class="time" id="singleTime">00:00</span>
+      </div>
+      <div id="dual" class="dual" hidden>
+        <div class="dual-row">
+          <span id="dualSwLabel">计时</span>
+          <b id="dualSw">00:00</b>
+        </div>
+        <div class="dual-row">
+          <span id="dualCdLabel">倒计时</span>
+          <b id="dualCd">00:00</b>
+        </div>
+      </div>
+    </div>
+    <script src="js/float.js"></script>
+  </body>
+</html>

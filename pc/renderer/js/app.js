@@ -463,7 +463,7 @@
 
   const app = {
     state: null,
-    tab: 'schedules',
+    tab: 'home',
     busyToggle: new Set(),
     sheet: null,
     interactiveAt: 0,
@@ -471,6 +471,9 @@
     heroKey: null,
     overrideKind: 'off',
     overrideDate: '',
+    hotkeyCapture: null,
+    cdInput: { hours: 0, minutes: 15, seconds: 0 },
+    timerTickTimer: null,
   };
 
   function applyState(nextState) {
@@ -498,7 +501,9 @@
     const count = enabledCount(state);
 
     const navItems = [
+      { tab: 'home', label: '首页', icon: 'home', badge: '' },
       { tab: 'schedules', label: '日程', icon: 'calendar', badge: count > 0 ? String(count) : '' },
+      { tab: 'timer', label: '计时', icon: 'timer', badge: '' },
       { tab: 'templates', label: '模板', icon: 'sparkles', badge: '' },
       { tab: 'settings', label: '设置', icon: 'sliders', badge: '' },
     ];
@@ -535,7 +540,7 @@
         }</span>
       </button>`;
 
-    $('#versionFoot').textContent = `v${state.version || '1.1.0'}`;
+    $('#versionFoot').textContent = `v${state.version || '1.2.0'}`;
   }
 
   /* ------------------------------------------------------------------ */
@@ -920,6 +925,24 @@
       </div>`;
   }
 
+  function renderHomeView() {
+    const state = app.state;
+    const now = new Date();
+    const eyebrow = `${now.getMonth() + 1}月${now.getDate()}日 ${WEEKDAY_FULL[now.getDay()]}`;
+    const hour = now.getHours();
+    const greeting = hour < 6 ? '夜深了' : hour < 11 ? '早上好' : hour < 13 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
+    return `
+      <div class="page-head">
+        <div>
+          <div class="page-eyebrow">${eyebrow}</div>
+          <h1 class="page-title">${greeting}</h1>
+          <p class="page-sub">此刻的声音状态与快捷定时，都在这里。</p>
+        </div>
+      </div>
+      ${renderHero(state)}
+      ${renderQuickPanel(state)}`;
+  }
+
   function renderSchedulesView() {
     const state = app.state;
     const now = Date.now();
@@ -969,8 +992,6 @@
         </div>
         <button class="add-btn" type="button" data-action="open-new" aria-label="新建日程" title="新建日程">${icon('plus')}</button>
       </div>
-      ${renderHero(state)}
-      ${renderQuickPanel(state)}
       <div class="section-head">
         <h2 class="section-title">我的日程 <span class="count-badge">${count}</span></h2>
         ${
@@ -980,6 +1001,171 @@
         }
       </div>
       ${listHtml}`;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Rendering: timer view (stopwatch / countdown)                       */
+  /* ------------------------------------------------------------------ */
+
+  function formatTimerClock(ms) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const seconds = total % 60;
+    return `${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}`;
+  }
+
+  function timerSnapshot(state, now = Date.now()) {
+    const sw = (state && state.stopwatch) || {};
+    const swMs = Math.max(0, Number(sw.elapsedMs) || 0) + (sw.running && sw.startedAt ? Math.max(0, now - sw.startedAt) : 0);
+    const cd = (state && state.countdown) || {};
+    const cdFinished = Boolean(cd.finishedAt) && !cd.running;
+    const cdMs = cd.running && cd.endAt ? Math.max(0, cd.endAt - now) : cdFinished ? 0 : Math.max(0, Number(cd.remainingMs) || 0);
+    return {
+      swRunning: Boolean(sw.running),
+      swMs,
+      cdRunning: Boolean(cd.running),
+      cdMs,
+      cdFinished,
+      cdTotalMs: Math.max(0, Number(cd.totalMs) || 0),
+    };
+  }
+
+  function renderTimerView() {
+    const state = app.state;
+    const t = timerSnapshot(state);
+    const input = app.cdInput || { hours: 0, minutes: 15, seconds: 0 };
+    const swStatus = t.swRunning ? '计时中' : t.swMs > 0 ? '已暂停' : '未开始';
+    const cdStatus = t.cdFinished ? '时间到' : t.cdRunning ? '倒计时中' : t.cdMs > 0 ? '已暂停' : '未开始';
+    const cdActive = t.cdRunning || t.cdMs > 0 || t.cdFinished;
+    const anyTimerActive = t.swRunning || t.swMs > 0 || cdActive;
+    const floatHidden = Boolean(state.floatHidden);
+    const presets = [
+      [5, '5 分钟'],
+      [15, '15 分钟'],
+      [25, '25 分钟'],
+      [45, '45 分钟'],
+      [60, '1 小时'],
+    ];
+
+    const countdownBody = cdActive
+      ? `
+        <div class="timer-display ${t.cdFinished ? 'is-finished' : ''}" id="countdownDisplay" data-kind="countdown">${formatTimerClock(t.cdMs)}</div>
+        <div class="timer-actions">
+          ${
+            t.cdFinished
+              ? `<button class="btn btn-primary" type="button" data-action="countdown-restart" data-total="${t.cdTotalMs}" ${t.cdTotalMs < 1000 ? 'disabled' : ''}>${icon('rotate')}再来一次</button>`
+              : t.cdRunning
+              ? `<button class="btn btn-secondary" type="button" data-action="countdown-pause">${icon('pause')}暂停</button>`
+              : `<button class="btn btn-primary" type="button" data-action="countdown-resume">${icon('play')}继续</button>`
+          }
+          <button class="btn btn-secondary" type="button" data-action="countdown-reset">${icon('x')}${t.cdFinished ? '知道了' : '重置'}</button>
+        </div>`
+      : `
+        <div class="timer-setup">
+          <div class="timer-inputs">
+            <label class="timer-input-box">
+              <input id="cdHours" type="number" min="0" max="23" value="${clamp(Math.round(Number(input.hours) || 0), 0, 23)}" inputmode="numeric" aria-label="小时" />
+              <span>时</span>
+            </label>
+            <label class="timer-input-box">
+              <input id="cdMinutes" type="number" min="0" max="59" value="${clamp(Math.round(Number(input.minutes) || 0), 0, 59)}" inputmode="numeric" aria-label="分钟" />
+              <span>分</span>
+            </label>
+            <label class="timer-input-box">
+              <input id="cdSeconds" type="number" min="0" max="59" value="${clamp(Math.round(Number(input.seconds) || 0), 0, 59)}" inputmode="numeric" aria-label="秒" />
+              <span>秒</span>
+            </label>
+          </div>
+          <div class="timer-presets">
+            ${presets
+              .map(
+                ([minutes, label]) =>
+                  `<button class="qchip" type="button" data-action="countdown-preset" data-minutes="${minutes}">${label}</button>`
+              )
+              .join('')}
+          </div>
+          <div class="timer-actions">
+            <button class="btn btn-primary" type="button" data-action="countdown-start">${icon('play')}开始倒计时</button>
+          </div>
+        </div>`;
+
+    return `
+      <div class="page-head">
+        <div>
+          <div class="page-eyebrow">工具</div>
+          <h1 class="page-title">计时</h1>
+          <p class="page-sub">一个悬浮小球，随时看见计时与倒计时。</p>
+        </div>
+      </div>
+      <div class="timer-wrap">
+        <section class="timer-card" id="stopwatchCard" aria-label="计时器">
+          <div class="timer-head">
+            <span class="timer-icon si-blue">${icon('timer')}</span>
+            <div class="timer-copy">
+              <h2 class="timer-title">计时器</h2>
+              <p class="timer-desc">点击开始计时，桌面上会自动出现悬浮小球，实时显示经过时间。</p>
+            </div>
+            <span class="timer-pill ${t.swRunning ? 'is-on' : t.swMs > 0 ? 'is-paused' : ''}">${swStatus}</span>
+          </div>
+          <div class="timer-display" id="stopwatchDisplay" data-kind="stopwatch">${formatTimerClock(t.swMs)}</div>
+          <div class="timer-actions">
+            ${
+              t.swRunning
+                ? `<button class="btn btn-secondary" type="button" data-action="stopwatch-pause">${icon('pause')}暂停</button>`
+                : `<button class="btn btn-primary" type="button" data-action="stopwatch-start">${icon('play')}${t.swMs > 0 ? '继续计时' : '开始计时'}</button>`
+            }
+            ${
+              t.swRunning || t.swMs > 0
+                ? `<button class="btn btn-secondary" type="button" data-action="stopwatch-reset">${icon('rotate')}归零</button>`
+                : ''
+            }
+          </div>
+        </section>
+
+        <section class="timer-card" id="countdownCard" aria-label="定时器">
+          <div class="timer-head">
+            <span class="timer-icon si-orange">${icon('clock')}</span>
+            <div class="timer-copy">
+              <h2 class="timer-title">定时器</h2>
+              <p class="timer-desc">设置倒计时时长，开始后悬浮小球会显示剩余时间，结束时提醒你。</p>
+            </div>
+            <span class="timer-pill ${t.cdRunning ? 'is-on' : t.cdFinished ? 'is-finished' : t.cdMs > 0 ? 'is-paused' : ''}">${cdStatus}</span>
+          </div>
+          ${countdownBody}
+        </section>
+
+        <div class="timer-foot">
+          <p class="timer-hint">悬浮小球仅会在计时或倒计时进行时出现，按住小球即可拖动位置；归零或重置后自动消失。右键小球可暂停、重置或隐藏。</p>
+          ${
+            anyTimerActive
+              ? `<button class="mini-btn" type="button" data-action="${floatHidden ? 'float-show' : 'float-hide'}">${
+                  floatHidden ? '显示悬浮球' : '隐藏悬浮球'
+                }</button>`
+              : ''
+          }
+        </div>
+      </div>`;
+  }
+
+  function updateTimerDisplays() {
+    if (!app.state || app.tab !== 'timer') return;
+    const now = Date.now();
+    const t = timerSnapshot(app.state, now);
+    const swEl = $('#stopwatchDisplay');
+    if (swEl) swEl.textContent = formatTimerClock(t.swMs);
+    const cdEl = $('#countdownDisplay');
+    if (cdEl) cdEl.textContent = formatTimerClock(t.cdMs);
+  }
+
+  function syncTimerTicker() {
+    const shouldRun = app.tab === 'timer';
+    if (shouldRun && !app.timerTickTimer) {
+      app.timerTickTimer = setInterval(updateTimerDisplays, 250);
+    } else if (!shouldRun && app.timerTickTimer) {
+      clearInterval(app.timerTickTimer);
+      app.timerTickTimer = null;
+    }
   }
 
   /* ------------------------------------------------------------------ */
@@ -1193,6 +1379,53 @@
       </div>`;
   }
 
+  function hotkeyKeycaps(accelerator) {
+    const parts = String(accelerator || '')
+      .split('+')
+      .map((part) => part.trim())
+      .filter(Boolean);
+    return parts.map((part) => `<kbd>${esc(part)}</kbd>`).join('<span class="hotkey-plus">+</span>');
+  }
+
+  function renderHotkeyRow(state, kind, title, desc, iconName, iconClass) {
+    const settings = state.settings || {};
+    const accel = (settings.hotkeys && settings.hotkeys[kind]) || '';
+    const status = (state.hotkeyStatus && state.hotkeyStatus[kind]) || {};
+    const capturing = Boolean(app.hotkeyCapture && app.hotkeyCapture.kind === kind);
+    const failed = !capturing && Boolean(accel) && (status.error || status.registered === false);
+    const descText = capturing
+      ? app.hotkeyCapture.error || '请按下新的快捷键，按 Esc 取消。'
+      : failed
+      ? `未生效：${status.error || '快捷键被占用'}`
+      : desc;
+    let controls;
+    if (capturing) {
+      controls = `<span class="hotkey-recording">${icon('zap')}按下组合键…</span>
+        <button class="mini-btn" type="button" data-action="hotkey-cancel">取消</button>`;
+    } else {
+      controls = `<button class="hotkey-keys ${accel ? '' : 'is-empty'}" type="button" data-action="hotkey-record" data-kind="${kind}" title="点击修改${esc(
+        title
+      )}快捷键" aria-label="${esc(title)}快捷键：${esc(accel || '未设置')}，点击修改">${
+        accel ? hotkeyKeycaps(accel) : '<span class="hotkey-unset">未设置</span>'
+      }</button>${
+        accel
+          ? `<button class="hotkey-clear" type="button" data-action="hotkey-clear" data-kind="${kind}" aria-label="清除${esc(
+              title
+            )}快捷键" title="清除快捷键">${icon('x')}</button>`
+          : ''
+      }`;
+    }
+    return `
+      <div class="setting-row hotkey-row ${failed ? 'has-error' : ''} ${capturing ? 'is-recording' : ''}" data-hotkey-kind="${kind}">
+        <span class="setting-icon ${iconClass}">${icon(iconName)}</span>
+        <div class="setting-main">
+          <div class="setting-title">${esc(title)}快捷键</div>
+          <div class="setting-desc">${esc(descText)}</div>
+        </div>
+        <div class="hotkey-controls">${controls}</div>
+      </div>`;
+  }
+
   function renderSettingsView() {
     const state = app.state;
     const settings = state.settings;
@@ -1254,6 +1487,13 @@
         </div>
         <p class="group-caption">开机自启在安装版中生效；关闭驻留托盘后，关闭窗口会直接退出静刻，定时任务也会停止。</p>
 
+        <div class="group-label">全局快捷键</div>
+        <div class="group-card" id="hotkeyCard">
+          ${renderHotkeyRow(state, 'mute', '静音', '一键把系统静音。', 'volumeX', 'si-blue')}
+          ${renderHotkeyRow(state, 'unmute', '取消静音', '一键取消静音，恢复声音。', 'volume2', 'si-green')}
+        </div>
+        <p class="group-caption">窗口最小化或隐藏到托盘时也生效；至少包含 Ctrl 或 Alt，或单独使用 F1–F24。点击按键即可重新录制，按 Esc 取消。</p>
+
         ${renderReportCard(state)}
 
         <div class="group-label">我的工作日例外</div>
@@ -1301,13 +1541,15 @@
             <div class="about-name">静刻<span>Quietime</span></div>
             <div class="about-desc">按时，把世界调成静音。<br />本地运行 · 无需账户 · 不联网</div>
           </div>
-          <div class="about-ver">v${esc(state.version || '1.1.0')}</div>
+          <div class="about-ver">v${esc(state.version || '1.2.0')}</div>
         </div>
       </div>`;
   }
 
   const VIEW_RENDERERS = {
+    home: renderHomeView,
     schedules: renderSchedulesView,
+    timer: renderTimerView,
     templates: renderTemplatesView,
     settings: renderSettingsView,
   };
@@ -1342,7 +1584,7 @@
   function render() {
     if (!app.state) return;
     const state = app.state;
-    if (!['schedules', 'templates', 'settings'].includes(app.tab)) app.tab = 'schedules';
+    if (!['home', 'schedules', 'timer', 'templates', 'settings'].includes(app.tab)) app.tab = 'home';
     closeScheduleMenu();
 
     const prevHeroKey = app.heroKey;
@@ -1358,15 +1600,17 @@
     main.scrollTop = keepScroll;
     const nextHeroKey = heroVisualKey(state);
     app.heroKey = nextHeroKey;
-    if (app.tab === 'schedules' && prevHeroKey && prevHeroKey !== nextHeroKey) {
+    if (app.tab === 'home' && prevHeroKey && prevHeroKey !== nextHeroKey) {
       playHeroTransition(active, prevHeroKey, nextHeroKey);
     }
+    syncTimerTicker();
     tickCountdowns();
   }
 
   function switchTab(tab) {
     if (!VIEW_RENDERERS[tab] || app.tab === tab) return;
     app.tab = tab;
+    app.hotkeyCapture = null;
     const main = $('#main');
     render();
     main.scrollTop = 0;
@@ -1515,6 +1759,95 @@
       else showToast((res && res.error) || '当前系统无法发送通知。', 'error');
     } catch (error) {
       showToast('发送测试通知失败。', 'error');
+    }
+  }
+
+  function hotkeyFromEvent(event) {
+    const mods = [];
+    if (event.ctrlKey) mods.push('Ctrl');
+    if (event.altKey) mods.push('Alt');
+    if (event.shiftKey) mods.push('Shift');
+    const code = event.code || '';
+    let key = '';
+    let match;
+    if ((match = /^Key([A-Z])$/.exec(code))) key = match[1];
+    else if ((match = /^Digit([0-9])$/.exec(code))) key = match[1];
+    else if ((match = /^F([1-9]|1[0-9]|2[0-4])$/.exec(code))) key = `F${match[1]}`;
+    else if (code === 'Space' || event.key === ' ') key = 'Space';
+    if (!key) return { ok: false, error: '这个按键暂不支持，请用字母、数字、空格或 F1–F24。' };
+    const isFunctionKey = /^F\d+$/.test(key);
+    if (!mods.includes('Ctrl') && !mods.includes('Alt') && !isFunctionKey) {
+      return { ok: false, error: '请至少加上 Ctrl 或 Alt，或单独使用 F1–F24。' };
+    }
+    if (!mods.length && isFunctionKey) return { ok: true, accelerator: key };
+    return { ok: true, accelerator: [...mods, key].join('+') };
+  }
+
+  function hotkeyLabel(kind) {
+    return kind === 'mute' ? '静音' : '取消静音';
+  }
+
+  async function handleHotkeyRecorded(kind, accelerator) {
+    try {
+      const res = await api.setHotkey(kind, accelerator);
+      if (res && res.state) applyState(res.state);
+      if (res && res.ok) {
+        showToast(`${hotkeyLabel(kind)}快捷键已设为 ${accelerator.split('+').join(' + ')}`, 'success');
+      } else {
+        showToast((res && res.error) || '快捷键设置失败，请换一个组合。', 'error');
+      }
+    } catch (error) {
+      showToast('快捷键设置失败，请稍后再试。', 'error');
+    }
+  }
+
+  async function handleHotkeyClear(kind) {
+    app.hotkeyCapture = null;
+    try {
+      const res = await api.setHotkey(kind, '');
+      if (res && res.state) applyState(res.state);
+      if (res && res.ok) showToast(`已清除${hotkeyLabel(kind)}快捷键`, 'success');
+      else showToast((res && res.error) || '清除快捷键失败，请稍后再试。', 'error');
+    } catch (error) {
+      showToast('清除快捷键失败，请稍后再试。', 'error');
+    }
+  }
+
+  async function runTimerAction(call, button) {
+    if (button) button.disabled = true;
+    try {
+      const res = await call();
+      if (res && res.state) applyState(res.state);
+      if (!res || !res.ok) showToast((res && res.error) || '操作失败，请稍后再试。', 'error');
+      return res;
+    } catch (error) {
+      showToast('操作失败，请稍后再试。', 'error');
+      return null;
+    } finally {
+      if (button && button.isConnected) button.disabled = false;
+    }
+  }
+
+  function readCountdownInputs() {
+    const hours = clamp(Math.floor(Number($('#cdHours') && $('#cdHours').value) || 0), 0, 23);
+    const minutes = clamp(Math.floor(Number($('#cdMinutes') && $('#cdMinutes').value) || 0), 0, 59);
+    const seconds = clamp(Math.floor(Number($('#cdSeconds') && $('#cdSeconds').value) || 0), 0, 59);
+    app.cdInput = { hours, minutes, seconds };
+    return (hours * 3600 + minutes * 60 + seconds) * 1000;
+  }
+
+  function applyCountdownPreset(minutes) {
+    const totalMinutes = Math.max(1, Math.round(Number(minutes) || 0));
+    const hours = Math.floor(totalMinutes / 60);
+    const mins = totalMinutes % 60;
+    app.cdInput = { hours, minutes: mins, seconds: 0 };
+    for (const [id, value] of [
+      ['cdHours', hours],
+      ['cdMinutes', mins],
+      ['cdSeconds', 0],
+    ]) {
+      const input = $(`#${id}`);
+      if (input) input.value = String(value);
     }
   }
 
@@ -3260,7 +3593,16 @@
     });
 
     document.addEventListener('input', (event) => {
-      if (event.target && event.target.id === 'overrideDate') app.overrideDate = event.target.value;
+      const target = event.target;
+      if (!target) return;
+      if (target.id === 'overrideDate') app.overrideDate = target.value;
+      if (target.id === 'cdHours' || target.id === 'cdMinutes' || target.id === 'cdSeconds') {
+        app.cdInput = {
+          hours: clamp(Math.floor(Number($('#cdHours') && $('#cdHours').value) || 0), 0, 23),
+          minutes: clamp(Math.floor(Number($('#cdMinutes') && $('#cdMinutes').value) || 0), 0, 59),
+          seconds: clamp(Math.floor(Number($('#cdSeconds') && $('#cdSeconds').value) || 0), 0, 59),
+        };
+      }
     });
 
     document.addEventListener('click', async (event) => {
@@ -3395,6 +3737,62 @@
         case 'toggle-setting':
           await handleToggleSetting(el.dataset.key, el);
           break;
+        case 'hotkey-record':
+          app.hotkeyCapture = { kind: el.dataset.kind, error: '' };
+          render();
+          break;
+        case 'hotkey-cancel':
+          app.hotkeyCapture = null;
+          render();
+          break;
+        case 'hotkey-clear':
+          await handleHotkeyClear(el.dataset.kind);
+          break;
+        case 'stopwatch-start':
+          await runTimerAction(() => api.stopwatch('start'), el);
+          break;
+        case 'stopwatch-pause':
+          await runTimerAction(() => api.stopwatch('pause'), el);
+          break;
+        case 'stopwatch-reset':
+          await runTimerAction(() => api.stopwatch('reset'), el);
+          break;
+        case 'countdown-start': {
+          const totalMs = readCountdownInputs();
+          if (totalMs < 1000) {
+            showToast('请先设置大于 0 秒的倒计时时长。', 'error');
+            break;
+          }
+          await runTimerAction(() => api.countdown({ action: 'start', totalMs }), el);
+          break;
+        }
+        case 'countdown-pause':
+          await runTimerAction(() => api.countdown({ action: 'pause' }), el);
+          break;
+        case 'countdown-resume':
+          await runTimerAction(() => api.countdown({ action: 'resume' }), el);
+          break;
+        case 'countdown-reset':
+          await runTimerAction(() => api.countdown({ action: 'reset' }), el);
+          break;
+        case 'countdown-restart': {
+          const totalMs = Math.round(Number(el.dataset.total) || 0);
+          if (totalMs < 1000) {
+            showToast('请重新设置倒计时时长。', 'error');
+            break;
+          }
+          await runTimerAction(() => api.countdown({ action: 'start', totalMs }), el);
+          break;
+        }
+        case 'countdown-preset':
+          applyCountdownPreset(el.dataset.minutes);
+          break;
+        case 'float-hide':
+          await runTimerAction(() => api.setFloatHidden(true), el);
+          break;
+        case 'float-show':
+          await runTimerAction(() => api.setFloatHidden(false), el);
+          break;
         case 'test-notification':
           await handleTestNotification();
           break;
@@ -3407,6 +3805,33 @@
     });
 
     document.addEventListener('keydown', (event) => {
+      if (app.hotkeyCapture) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          app.hotkeyCapture = null;
+          render();
+          return;
+        }
+        if (event.repeat) return;
+        // Ignore bare modifier presses so the user can roll into a chord.
+        if (['Control', 'Alt', 'Shift', 'Meta'].includes(event.key)) {
+          event.preventDefault();
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        const parsed = hotkeyFromEvent(event);
+        if (!parsed.ok) {
+          app.hotkeyCapture = { ...app.hotkeyCapture, error: parsed.error };
+          render();
+          return;
+        }
+        const kind = app.hotkeyCapture.kind;
+        app.hotkeyCapture = null;
+        handleHotkeyRecorded(kind, parsed.accelerator);
+        return;
+      }
       if (bootLocked() && (event.key === 'Enter' || event.key === ' ')) {
         event.preventDefault();
         return;
