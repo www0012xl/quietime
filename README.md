@@ -10,7 +10,7 @@
 
 | 位置 | 说明 |
 | --- | --- |
-| [Releases](../../releases/latest) | 预编译产物：`Quietime-Setup-1.0.1.exe` 安装程序（Windows x64，NSIS，可选安装目录、创建桌面与开始菜单快捷方式，约 117 MB）；`Quietime-1.0.1-win-x64-portable.zip` 免安装压缩包（解压后直接运行 `Quietime.exe`，约 152 MB） |
+| [Releases](https://github.com/www0012xl/quietime/releases/latest) | 预编译产物：`Quietime-Setup-1.0.1.exe` 安装程序（Windows x64，NSIS，可选安装目录、创建桌面与开始菜单快捷方式，约 117 MB）；`Quietime-1.0.1-win-x64-portable.zip` 免安装压缩包（解压后直接运行 `Quietime.exe`，约 152 MB） |
 | [`pc/`](pc) | Windows 端完整源码（Electron + 原生 HTML/CSS/JS + Rust 系统控制助手），可自行构建 |
 | [`pc/README.md`](pc/README.md) | 功能说明、补执行与恢复规则、资源占用实测、构建方式、测试记录 |
 | [`pc/screenshots/`](pc/screenshots) | 界面截图 |
@@ -27,7 +27,7 @@
 
 ## 30 秒上手
 
-1. 从 [Releases](../../releases/latest) 下载 `Quietime-Setup-1.0.1.exe` 完成安装，从桌面或开始菜单打开「静刻 Quietime」；首次打开是「日程」首页，不会自动弹出新建窗口。也可以下载免安装压缩包 `Quietime-1.0.1-win-x64-portable.zip`，解压后运行 `Quietime.exe`。
+1. 从 [Releases](https://github.com/www0012xl/quietime/releases/latest) 下载 `Quietime-Setup-1.0.1.exe` 完成安装，从桌面或开始菜单打开「静刻 Quietime」；首次打开是「日程」首页，不会自动弹出新建窗口。也可以下载免安装压缩包 `Quietime-1.0.1-win-x64-portable.zip`，解压后运行 `Quietime.exe`。
 2. 在「日程」页点右上角 **+** 新建，或到「模板」页一键添加「夜间安眠 / 午间小憩 / 深度工作 / 会议专注 / 周末影院」。
 3. 设置操作（系统静音、取消静音、调节音量、锁定屏幕、关闭显示器、进入睡眠）、时间、重复方式；声音类操作可选「结束后恢复原状」及时长。
 4. 关闭主窗口后应用留在系统托盘继续按时执行；托盘菜单可随时静音/取消静音或退出。
