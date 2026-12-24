@@ -53,6 +53,7 @@ function defaultState() {
     focus: null,
     awakeSession: null,
     baseline: null,
+    pendingRestore: null,
     stopwatch: defaultStopwatch(),
     countdown: defaultCountdown(),
     floatHidden: false,
@@ -277,6 +278,19 @@ class Store {
       baseline:
         raw.baseline && typeof raw.baseline === 'object' && Number.isFinite(raw.baseline.volume)
           ? { muted: Boolean(raw.baseline.muted), volume: Math.max(0, Math.min(100, Math.round(raw.baseline.volume))) }
+          : null,
+      pendingRestore:
+        raw.pendingRestore &&
+        typeof raw.pendingRestore === 'object' &&
+        Number.isFinite(raw.pendingRestore.volume)
+          ? {
+              volume: Math.max(0, Math.min(100, Math.round(raw.pendingRestore.volume))),
+              muted: Boolean(raw.pendingRestore.muted),
+              label: String(raw.pendingRestore.label || '声音会话').slice(0, 40),
+              since: Number.isFinite(raw.pendingRestore.since) ? Math.round(raw.pendingRestore.since) : Date.now(),
+              attempts: Math.max(0, Math.min(999, Math.round(Number(raw.pendingRestore.attempts) || 0))),
+              nextRetryAt: Number.isFinite(raw.pendingRestore.nextRetryAt) ? Math.round(raw.pendingRestore.nextRetryAt) : 0,
+            }
           : null,
       stopwatch: sanitizeStopwatch(raw.stopwatch),
       countdown: sanitizeCountdown(raw.countdown),

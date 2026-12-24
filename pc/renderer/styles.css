@@ -3364,6 +3364,15 @@ img {
   background: linear-gradient(135deg, #fff8e8 0%, #fff0d2 100%);
 }
 
+.active-box.is-pending {
+  border-color: rgba(255, 149, 0, 0.28);
+  background: linear-gradient(135deg, #fff8e8 0%, #ffedcf 100%);
+}
+
+.active-box.is-pending .active-kicker .ic {
+  color: #c27500;
+}
+
 .active-top {
   display: flex;
   align-items: center;

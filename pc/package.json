@@ -1,7 +1,7 @@
 {
   "name": "quietime",
   "productName": "Quietime",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "静刻 — 按时为 Windows 静音与调节状态",
   "main": "electron/main.js",
   "author": "Quietime",

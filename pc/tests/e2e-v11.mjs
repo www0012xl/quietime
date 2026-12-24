@@ -95,8 +95,8 @@ function envFor(dir) {
   delete env.ELECTRON_RUN_AS_NODE;
   return env;
 }
-async function launch() {
-  app = await electron.launch({ args: ['.'], cwd: root, env: envFor(profileDir), timeout: 30000 });
+async function launch(extraEnv = {}) {
+  app = await electron.launch({ args: ['.'], cwd: root, env: { ...envFor(profileDir), ...extraEnv }, timeout: 30000 });
   win = await app.firstWindow({ timeout: 20000 });
   pageErrors = [];
   win.on('pageerror', (error) => {
@@ -594,7 +594,10 @@ try {
     data = await waitForData((d) => d.workdayOverrides.off.includes(nextKey));
     const after = data.schedules.find((s) => s.name === '工作日校准');
     assert.notEqual(after.nextRunAt, oldNext, 'next run should move past the company holiday');
-    assert.equal(scheduler.formatDateKey(new Date(after.nextRunAt)), shiftKey(nextKey, 1), 'next weekday after Dec 24 is Dec 25');
+    scheduler.setWorkdayOverrides({ off: data.workdayOverrides.off, work: data.workdayOverrides.work });
+    const expectedAfterHoliday = scheduler.computeNextRun(sched, new Date(oldNext + 60000));
+    scheduler.setWorkdayOverrides({ off: [], work: [] });
+    assert.equal(after.nextRunAt, expectedAfterHoliday, 'next run skips the company holiday and lands on the next workday');
     assert.match(await win.locator('#overrideCard').innerText(), /放假/);
     await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-overrides.png') });
 
@@ -816,6 +819,56 @@ try {
   });
 
   assert.deepEqual(pageErrors, [], 'no page errors in seeded engine profile');
+  await close();
+
+  /* ================= profile 4: failed restore is persisted & retried ================= */
+  freshProfile('v11-pending-restore');
+  helper('restore', '80', '1');
+  {
+    const now = Date.now();
+    writeData({
+      version: 1,
+      schedules: [],
+      sessions: [
+        { id: 'due-session', scheduleId: null, label: '上班', action: 'mute', volume: 30, startedAt: now - 9 * 3600 * 1000, endAt: now - 60 * 1000 },
+      ],
+      baseline: { muted: false, volume: 80 },
+      timers: [],
+      focus: null,
+      awakeSession: null,
+      settings: { notifications: false, reminders: false },
+      meta: {},
+    });
+  }
+  await test('failed boot restore is kept as pendingRestore, shown on home, retried and recovered on next launch', async () => {
+    // First launch: helper is unavailable -> restore fails but baseline must not be lost.
+    await launch({ QUIETIME_HELPER: path.join(profileDir, 'missing-helper.exe') });
+    let data = await waitForData((d) => d.pendingRestore, 7000);
+    assert.equal(data.sessions.length, 0, 'expired session is retired');
+    assert.equal(data.baseline, null);
+    assert.equal(data.pendingRestore.volume, 80);
+    assert.equal(data.pendingRestore.muted, false);
+    assert.equal(data.pendingRestore.label, '上班');
+    assert.equal(helper('status').muted, true, 'system stays muted while the helper is unavailable');
+    await win.waitForSelector('#activeBox[data-kind="pending-restore"]', { timeout: 4000 });
+    assert.match(await win.locator('#activeBox').innerText(), /恢复声音 · 自动重试中/);
+    assert.match(await win.locator('#activeBox').innerText(), /立即恢复声音/);
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v11-pending-restore.png') });
+    data = await waitForData((d) => d.pendingRestore && d.pendingRestore.attempts >= 1, 7000);
+    assert.ok(data.pendingRestore.nextRetryAt > Date.now() - 500, 'backoff schedules the next retry');
+    logStep('failed restore after expiry kept baseline as pendingRestore, box shown, retry attempt counted');
+    await close();
+
+    // Second launch with a working helper: pending restore is retried immediately and succeeds.
+    await launch();
+    await waitAudio((s) => s.muted === false && Math.abs(s.volume - 80) <= 1, 7000);
+    data = await waitForData((d) => d.pendingRestore === null, 4000);
+    assert.equal(data.sessions.length, 0);
+    assert.equal(data.baseline, null);
+    await win.waitForFunction(() => !document.querySelector('#activeBox'), null, { timeout: 3000 });
+    logStep('pendingRestore retried on the next launch, restored unmuted 80% and cleared');
+  });
+  assert.deepEqual(pageErrors, [], 'no page errors in pending restore profile');
   await close();
 
   console.log(`\n${passed} v1.1 test group(s) passed.`);

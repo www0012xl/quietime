@@ -225,7 +225,7 @@ try {
     assert.equal(dom.quickPanel, true, 'quick timer panel is visible on the home page');
     assert.equal(dom.hero, true, 'hero status card is visible on the home page');
     assert.equal(dom.heroTitle, initial.muted ? '此刻，万籁俱寂' : '声音已开启');
-    assert.equal(facts.version, '1.2.1');
+    assert.equal(facts.version, '1.2.2');
     // Default size must be clearly smaller than the full work area: 1080×720-ish with visible margins.
     const { bounds, workArea } = facts;
     assert.ok(bounds.width <= 1088 && bounds.width >= 1060, `unexpected default width ${bounds.width}`);
@@ -921,7 +921,11 @@ try {
     await win.click('.ctx-item[data-menu-action="run"]');
     const during = await waitAudio((s) => s.muted === false && Math.abs(s.volume - 42) <= 1, 7000);
     assert.equal(during.muted, false);
-    data = readData();
+    for (let i = 0; i < 30; i += 1) {
+      data = readData();
+      if (data.sessions.length === 1) break;
+      await win.waitForTimeout(100);
+    }
     assert.equal(data.sessions.length, 1);
     assert.equal(data.sessions[0].label, '滚轮日程 副本');
     await win.click('[data-action="nav"][data-tab="home"]');

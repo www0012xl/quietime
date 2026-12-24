@@ -540,7 +540,7 @@
         }</span>
       </button>`;
 
-    $('#versionFoot').textContent = `v${state.version || '1.2.1'}`;
+    $('#versionFoot').textContent = `v${state.version || '1.2.2'}`;
   }
 
   /* ------------------------------------------------------------------ */
@@ -572,6 +572,10 @@
     } else if (latest) {
       title = muted ? '此刻，万籁俱寂' : '声音已开启';
       desc = `「${esc(latest.label)}」进行中 · ${formatSessionEnd(latest.endAt, now)} 自动恢复`;
+    } else if (state.pendingRestore) {
+      const pending = state.pendingRestore;
+      title = '正在恢复声音';
+      desc = `「${esc(pending.label)}」结束后的恢复原状未成功，正在自动重试 · 当前音量 ${audio.volume}%`;
     } else if (awake) {
       title = '电脑保持唤醒';
       desc = `「${esc(awake.label)}」保持唤醒至 ${formatSessionEnd(awake.endAt, now)}${
@@ -638,6 +642,7 @@
   function renderQuickPanel(state) {
     const now = Date.now();
     const focus = state.focus;
+    const pending = state.pendingRestore;
     const awake = state.awakeSession;
     const sessions = (state.sessions || []).slice();
     const latestSession = sessions.sort((a, b) => b.startedAt - a.startedAt)[0] || null;
@@ -679,6 +684,21 @@
                 : ''
             }
             <button class="quick-btn" type="button" data-action="focus-stop">${icon('x')}结束专注并恢复</button>
+          </div>
+        </div>`;
+    } else if (pending) {
+      activeHtml = `
+        <div class="active-box is-pending" id="activeBox" data-kind="pending-restore">
+          <div class="active-top">
+            <span class="active-kicker">${icon('volume2')}<span>恢复声音 · 自动重试中</span></span>
+            <span class="active-end">已重试 ${Number(pending.attempts) || 0} 次</span>
+          </div>
+          <div class="active-main">
+            <span class="active-remaining">恢复中</span>
+            <span class="active-hint">「${esc(pending.label)}」结束后的恢复原状未成功，静刻会自动重试；也可立即手动恢复</span>
+          </div>
+          <div class="active-actions">
+            <button class="quick-btn primary" type="button" data-action="restore-all">${icon('volume2')}立即恢复声音</button>
           </div>
         </div>`;
     } else if (latestSession) {
@@ -1541,7 +1561,7 @@
             <div class="about-name">静刻<span>Quietime</span></div>
             <div class="about-desc">按时，把世界调成静音。<br />本地运行 · 无需账户 · 不联网</div>
           </div>
-          <div class="about-ver">v${esc(state.version || '1.2.1')}</div>
+          <div class="about-ver">v${esc(state.version || '1.2.2')}</div>
         </div>
       </div>`;
   }

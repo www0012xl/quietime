@@ -266,6 +266,56 @@ async function restoreAudioTo(base) {
   return res;
 }
 
+/* ------------------------------------------------------------------ */
+/* Pending baseline restore                                            */
+/* ------------------------------------------------------------------ */
+// A restore that fails (audio endpoint not ready right after boot/wake, driver
+// hiccup, helper timeout) must never throw the baseline away. It is persisted
+// as pendingRestore and retried with backoff, including after the next launch.
+
+const PENDING_RETRY_STEPS_MS = [1500, 3000, 6000, 12000, 30000, 60000];
+
+function pendingRetryDelay(attempts) {
+  const index = Math.max(0, Math.min(PENDING_RETRY_STEPS_MS.length - 1, (Number(attempts) || 0)));
+  return PENDING_RETRY_STEPS_MS[index];
+}
+
+function setPendingRestore(base, label, now = Date.now()) {
+  if (!base || !Number.isFinite(Number(base.volume))) return null;
+  state.pendingRestore = {
+    volume: Math.max(0, Math.min(100, Math.round(Number(base.volume)))),
+    muted: Boolean(base.muted),
+    label: String(label || '声音会话').slice(0, 40),
+    since: now,
+    attempts: 0,
+    nextRetryAt: now + PENDING_RETRY_STEPS_MS[0],
+  };
+  return state.pendingRestore;
+}
+
+async function tryRestoreBaseline(base) {
+  const res = await runHelper(['restore', String(base.volume), base.muted ? '1' : '0']);
+  if (res.ok) applyAudioResult(res);
+  else await refreshAudio();
+  return res;
+}
+
+async function retryPendingRestore(now) {
+  const pending = state.pendingRestore;
+  if (!pending) return false;
+  if (Number.isFinite(pending.nextRetryAt) && pending.nextRetryAt > now) return false;
+  const res = await tryRestoreBaseline(pending);
+  if (res.ok) {
+    state.pendingRestore = null;
+    const tail = pending.muted ? `保持静音（音量 ${pending.volume}%）` : `系统音量已恢复为 ${pending.volume}%`;
+    notify('已恢复原状', `「${pending.label}」的声音已恢复，${tail}。`, { force: false });
+  } else {
+    pending.attempts = Math.min(999, (Number(pending.attempts) || 0) + 1);
+    pending.nextRetryAt = now + pendingRetryDelay(pending.attempts);
+  }
+  return true;
+}
+
 function clampMinutes(value, min, max) {
   const n = Math.round(Number(value));
   if (!Number.isFinite(n) || n < min || n > max) return null;
@@ -296,6 +346,7 @@ async function startQuickMute({ minutes, endAt, label } = {}) {
   const res = await runHelper(['mute']);
   if (!res.ok) return { ok: false, error: res.error || '静音失败。' };
   applyAudioResult(res);
+  state.pendingRestore = null;
   if (state.sessions.length === 0) state.baseline = before;
   const session = {
     id: crypto.randomUUID(),
@@ -324,30 +375,63 @@ async function extendLatestSession(minutes) {
 
 async function restoreAllNow() {
   let acted = false;
+  let failure = null;
   if (state.focus) {
     const f = state.focus;
     if (f.phase === 'focus') {
       const elapsed = Math.max(1, Math.round((Math.min(Date.now(), f.phaseEndAt) - f.phaseStartedAt) / 60000));
       recordStat(f.phaseStartedAt, { focusMin: elapsed });
     }
-    await restoreAudioTo(f.baseline);
+    const res = await restoreAudioTo(f.baseline);
     state.focus = null;
     acted = true;
+    if (!res.ok) {
+      setPendingRestore(f.baseline, f.label || '专注循环');
+      failure = res.error || '未知错误';
+    }
   }
   if (state.sessions.length > 0) {
     const base = state.baseline;
+    const label = (state.sessions.slice().sort((a, b) => b.startedAt - a.startedAt)[0] || {}).label || '声音会话';
+    const res = await tryRestoreBaseline(base);
     state.sessions = [];
     state.baseline = null;
-    const res = await restoreAudioTo(base);
     acted = true;
-    if (!res.ok) notify('恢复声音失败', `恢复原状失败：${res.error || '未知错误'}`, { force: false });
+    if (res.ok) {
+      if (state.pendingRestore && state.pendingRestore.label === label) state.pendingRestore = null;
+    } else {
+      setPendingRestore(base, label);
+      failure = res.error || '未知错误';
+    }
+  }
+  if (state.pendingRestore) {
+    const pending = state.pendingRestore;
+    if (!failure) {
+      const res = await tryRestoreBaseline(pending);
+      if (res.ok) {
+        state.pendingRestore = null;
+        acted = true;
+      } else {
+        failure = res.error || '未知错误';
+      }
+    }
+    if (state.pendingRestore) {
+      pending.attempts = Math.min(999, (Number(pending.attempts) || 0) + 1);
+      pending.nextRetryAt = Date.now() + pendingRetryDelay(pending.attempts);
+    }
   }
   if (!acted && audio.ok && audio.muted) {
     const res = await runHelper(['unmute']);
     if (res.ok) {
       applyAudioResult(res);
       acted = true;
+    } else {
+      failure = failure || res.error || '未知错误';
     }
+  }
+  if (failure) {
+    notify('恢复声音失败', `恢复原状失败：${failure}。静刻会自动重试。`, { force: false });
+    return { ok: false, error: `恢复原状失败：${failure}` };
   }
   return { ok: acted, message: acted ? '已结束进行中的声音状态并恢复。' : '当前没有需要恢复的声音状态。' };
 }
@@ -408,6 +492,7 @@ async function startFocus({ focusMin, breakMin, cycles } = {}) {
   const res = await runHelper(['mute']);
   if (!res.ok) return { ok: false, error: res.error || '静音失败。' };
   applyAudioResult(res);
+  state.pendingRestore = null;
   const now = Date.now();
   state.focus = {
     id: crypto.randomUUID(),
@@ -658,6 +743,10 @@ function initState() {
     state.countdown.finishedAt = Date.now();
   }
   state.baseline = loaded.baseline || null;
+  state.pendingRestore = loaded.pendingRestore || null;
+  // A restore that was still pending when the app last exited gets an
+  // immediate attempt on this launch (even if its backoff was in the future).
+  if (state.pendingRestore) state.pendingRestore.nextRetryAt = 0;
   state.ics = loaded.ics || { fileName: null, importedAt: 0, events: [] };
   state.workdayOverrides = loaded.workdayOverrides || { off: [], work: [] };
   setWorkdayOverrides(state.workdayOverrides);
@@ -754,6 +843,9 @@ async function startEffectForSchedule(schedule, { sessionEndAt = null } = {}) {
 
   const res = await executeEffect(schedule.action, schedule.volume);
   if (!res.ok) return res;
+  if (schedule.action === 'mute' || schedule.action === 'unmute' || schedule.action === 'volume') {
+    state.pendingRestore = null;
+  }
 
   let endAt = null;
   if (usesRestore) {
@@ -790,20 +882,23 @@ async function expireDueSessions(now) {
       state.baseline = null;
       let restored = false;
       if (base) {
-        let res = await runHelper(['restore', String(base.volume), base.muted ? '1' : '0']);
+        let res = await tryRestoreBaseline(base);
         if (!res.ok) {
-          // One quick retry covers transient helper/device hiccups before we alarm the user.
+          // One quick retry covers transient helper/device hiccups before we fall back to backoff.
           await new Promise((resolve) => setTimeout(resolve, 700));
-          res = await runHelper(['restore', String(base.volume), base.muted ? '1' : '0']);
+          res = await tryRestoreBaseline(base);
         }
         if (res.ok) {
-          applyAudioResult(res);
           restored = true;
+          if (state.pendingRestore && state.pendingRestore.label === session.label) state.pendingRestore = null;
         } else {
-          await refreshAudio();
-          notify('恢复声音失败', `「${session.label}」已结束，但恢复原状失败：${res.error || '未知错误'}。打开静刻可点击「恢复声音」重试。`, {
-            force: false,
-          });
+          // Never drop the baseline: keep retrying (and across restarts) until the audio returns.
+          setPendingRestore(base, session.label, now);
+          notify(
+            '恢复声音失败',
+            `「${session.label}」已结束，但恢复原状失败：${res.error || '未知错误'}。静刻会自动重试，也可在首页点「立即恢复声音」。`,
+            { force: false }
+          );
         }
       }
       if (restored) {
@@ -1060,6 +1155,7 @@ function hasActiveTask() {
   return Boolean(
     (state.sessions && state.sessions.length) ||
       state.focus ||
+      state.pendingRestore ||
       state.awakeSession ||
       (state.timers && state.timers.length) ||
       sw.running ||
@@ -1352,6 +1448,7 @@ async function tick() {
 
   // Focus cycle transitions first (they may restore or mute audio), then the
   // regular restore sessions, keep-awake expiry and delayed quick actions.
+  if (await retryPendingRestore(now)) changed = true;
   if (await advanceFocus(now)) changed = true;
   if (await expireDueSessions(now)) changed = true;
   if (await expireAwakeSession(now)) changed = true;
@@ -1423,6 +1520,9 @@ function armScheduler() {
   if (state.awakeSession && typeof state.awakeSession.endAt === 'number') {
     next = Math.min(next, state.awakeSession.endAt);
   }
+  if (state.pendingRestore && Number.isFinite(state.pendingRestore.nextRetryAt)) {
+    next = Math.min(next, state.pendingRestore.nextRetryAt);
+  }
 
   const now = Date.now();
   const delay = Number.isFinite(next) ? Math.max(25, Math.min(next - now + 25, 60000)) : 60000;
@@ -1475,6 +1575,8 @@ function refreshTray() {
   let tooltip = APP_TITLE;
   if (focus) {
     tooltip += ` · ${focus.phase === 'focus' ? '专注中' : '休息中'} ${focus.cycle}/${focus.cycles} · 至 ${clockOf(focus.phaseEndAt)}`;
+  } else if (state.pendingRestore) {
+    tooltip += ' · 正在恢复声音';
   } else if (active) {
     tooltip += ` · 自动恢复 ${clockOf(active.endAt)}`;
   } else if (awake) {
@@ -2139,6 +2241,7 @@ function registerIpc() {
     enqueue(async () => {
       const res = await restoreAllNow();
       commit();
+      if (res && res.error) return { ok: false, error: res.error, state: publicState() };
       return { ok: true, state: publicState(), message: res.message };
     })
   );
@@ -2417,6 +2520,8 @@ async function toggleMuteInternal() {
   const res = await runHelper(['toggle']);
   if (res.ok) {
     applyAudioResult(res);
+    // A manual mute/unmute takes over from any pending automatic restoration.
+    if (state.pendingRestore) state.pendingRestore = null;
   } else {
     audio = { ...audio, ok: false, error: res.error || '音频服务暂时不可用', updatedAt: Date.now() };
   }
@@ -2460,7 +2565,11 @@ if (!app.requestSingleInstanceLock()) {
     startupReport = { done: [], skipped: [] };
     requestTick();
 
-    powerMonitor.on('resume', () => requestTick());
+    powerMonitor.on('resume', () => {
+      // After wake the audio endpoint is usually back: retry a pending restore now.
+      if (state && state.pendingRestore) state.pendingRestore.nextRetryAt = 0;
+      requestTick();
+    });
     powerMonitor.on('unlock-screen', () => requestTick());
     powerMonitor.on('suspend', () => {
       try {
