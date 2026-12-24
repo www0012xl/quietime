@@ -225,7 +225,7 @@ try {
     assert.equal(dom.quickPanel, true, 'quick timer panel is visible on the home page');
     assert.equal(dom.hero, true, 'hero status card is visible on the home page');
     assert.equal(dom.heroTitle, initial.muted ? '此刻，万籁俱寂' : '声音已开启');
-    assert.equal(facts.version, '1.2.2');
+    assert.equal(facts.version, '1.2.3');
     // Default size must be clearly smaller than the full work area: 1080×720-ish with visible margins.
     const { bounds, workArea } = facts;
     assert.ok(bounds.width <= 1088 && bounds.width >= 1060, `unexpected default width ${bounds.width}`);
@@ -505,18 +505,45 @@ try {
     const card = win.locator('.schedule-card', { hasText: '会议静音' });
     const before = readData().schedules.find((s) => s.name === '会议静音');
     await card.locator('.switch').click();
-    await win.waitForTimeout(600);
+    await win.waitForFunction(() => Boolean(document.querySelector('.schedule-card[data-motion-dir="off"]')), null, { timeout: 2500 });
+    const offMotion = await win.evaluate(() => {
+      const el = document.querySelector('.schedule-card[data-motion-dir]');
+      const anims = document.getAnimations();
+      return {
+        dir: el && el.dataset.motionDir,
+        bodyAnim: anims.some((a) => a.effect && a.effect.target && a.effect.target.classList && a.effect.target.classList.contains('s-body')),
+        fadeAnim: anims.some((a) => a.effect && a.effect.target === el && a.effect.getTiming().duration === 460),
+      };
+    });
+    assert.equal(offMotion.dir, 'off');
+    assert.equal(offMotion.bodyAnim, true, 'bright→dim fade animation runs on the card body');
+    assert.equal(offMotion.fadeAnim, true, 'bright→dim fade animation runs on the card surface');
+    await win.waitForTimeout(650);
     let after = readData().schedules.find((s) => s.name === '会议静音');
     assert.equal(after.enabled, false);
     assert.equal(after.nextRunAt, null);
     assert.equal(await card.locator('.switch').getAttribute('aria-checked'), 'false');
     await card.locator('.switch').click();
-    await win.waitForTimeout(600);
+    await win.waitForFunction(() => Boolean(document.querySelector('.schedule-card[data-motion-dir="on"]')), null, { timeout: 2500 });
+    const onMotion = await win.evaluate(() => {
+      const el = document.querySelector('.schedule-card[data-motion-dir]');
+      const anims = document.getAnimations();
+      return {
+        dir: el && el.dataset.motionDir,
+        bodyAnim: anims.some((a) => a.effect && a.effect.target && a.effect.target.classList && a.effect.target.classList.contains('s-body')),
+        fadeAnim: anims.some((a) => a.effect && a.effect.target === el && a.effect.getTiming().duration === 460),
+      };
+    });
+    assert.equal(onMotion.dir, 'on');
+    assert.equal(onMotion.bodyAnim, true, 'dim→bright fade animation runs on the card body');
+    assert.equal(onMotion.fadeAnim, true, 'dim→bright fade animation runs on the card surface');
+    await win.waitForTimeout(650);
     after = readData().schedules.find((s) => s.name === '会议静音');
     assert.equal(after.enabled, true);
     assert.ok(after.nextRunAt >= before.nextRunAt, 'nextRunAt should be recomputed forward');
     assert.equal(readData().sessions.length, 0);
     logStep('toggle off cleared nextRunAt; toggle on recomputed a future run without firing now');
+    logStep('toggling plays bright↔dim fade and switch animations both ways');
   });
 
   await test('run-now applies real volume via session, and an expired session restores after relaunch', async () => {

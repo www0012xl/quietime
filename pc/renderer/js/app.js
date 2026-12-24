@@ -465,6 +465,7 @@
     state: null,
     tab: 'home',
     busyToggle: new Set(),
+    cardMotion: null,
     sheet: null,
     interactiveAt: 0,
     audioPollTimer: null,
@@ -540,7 +541,7 @@
         }</span>
       </button>`;
 
-    $('#versionFoot').textContent = `v${state.version || '1.2.2'}`;
+    $('#versionFoot').textContent = `v${state.version || '1.2.3'}`;
   }
 
   /* ------------------------------------------------------------------ */
@@ -1561,7 +1562,7 @@
             <div class="about-name">静刻<span>Quietime</span></div>
             <div class="about-desc">按时，把世界调成静音。<br />本地运行 · 无需账户 · 不联网</div>
           </div>
-          <div class="about-ver">v${esc(state.version || '1.2.2')}</div>
+          <div class="about-ver">v${esc(state.version || '1.2.3')}</div>
         </div>
       </div>`;
   }
@@ -1601,6 +1602,137 @@
     }, 1160);
   }
 
+  function captureCardVisual(card) {
+    const cs = getComputedStyle;
+    const body = card.querySelector('.s-body');
+    const tile = card.querySelector('.tile');
+    const name = card.querySelector('.s-name');
+    const sw = card.querySelector('.switch');
+    return {
+      cardBg: cs(card).backgroundColor,
+      cardShadow: cs(card).boxShadow,
+      bodyOpacity: cs(body).opacity,
+      tileFilter: cs(tile).filter,
+      tileOpacity: cs(tile).opacity,
+      nameColor: cs(name).color,
+      switchBg: cs(sw).backgroundColor,
+    };
+  }
+
+  function beginCardMotion(id, enabled) {
+    const card = document.querySelector(`#view-schedules .schedule-card[data-id="${id}"]`);
+    app.cardMotion = { id, dir: enabled ? 'on' : 'off', from: card ? captureCardVisual(card) : null };
+  }
+
+  function captureScheduleRects() {
+    const rects = new Map();
+    const view = $('#view-schedules');
+    if (!view) return rects;
+    view.querySelectorAll('.schedule-card').forEach((card) => {
+      const r = card.getBoundingClientRect();
+      rects.set(card.dataset.id, { top: r.top, left: r.left });
+    });
+    return rects;
+  }
+
+  // FLIP reorder + bright↔dim fade when a schedule is switched on/off.
+  function animateScheduleList(prevRects) {
+    const view = $('#view-schedules');
+    if (!view) return;
+    const reduced = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    const cards = Array.from(view.querySelectorAll('.schedule-card'));
+    const motion = app.cardMotion;
+    app.cardMotion = null;
+
+    // FLIP: cards that changed position glide from their old spot to the new one.
+    if (!reduced) {
+      for (const card of cards) {
+        const prev = prevRects.get(card.dataset.id);
+        if (!prev) continue;
+        const next = card.getBoundingClientRect();
+        const dy = prev.top - next.top;
+        const dx = prev.left - next.left;
+        if (Math.abs(dy) < 0.5 && Math.abs(dx) < 0.5) continue;
+        const duration = Math.round(Math.min(620, 420 + Math.min(180, Math.abs(dy) * 0.35)));
+        const isToggled = Boolean(motion && card.dataset.id === motion.id);
+        // The toggled card lifts slightly and stays above its neighbours while
+        // it glides across rows, so the list reads like a drag-reorder.
+        const frames = isToggled
+          ? [
+              { transform: `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(0.985)`, offset: 0 },
+              {
+                transform: `translate3d(${(dx * 0.45).toFixed(2)}px, ${(dy * 0.55).toFixed(2)}px, 0) scale(1.014)`,
+                offset: 0.55,
+              },
+              { transform: 'translate3d(0, 0, 0) scale(1)', offset: 1 },
+            ]
+          : [
+              { transform: `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0)` },
+              { transform: 'translate3d(0, 0, 0)' },
+            ];
+        if (isToggled) {
+          card.classList.add('is-reordering');
+          setTimeout(() => {
+            if (card.isConnected) card.classList.remove('is-reordering');
+          }, 720);
+        }
+        card.animate(frames, { duration, easing: 'cubic-bezier(0.2, 0.86, 0.24, 1)' });
+      }
+    }
+
+    if (!motion) return;
+    const card = view.querySelector(`.schedule-card[data-id="${motion.id}"]`);
+    if (!card) return;
+    const towardOff = motion.dir === 'off';
+    // Skip if this render isn't the expected transition (e.g. rollback).
+    if (card.classList.contains('is-off') !== towardOff) return;
+    card.dataset.motionDir = motion.dir;
+    setTimeout(() => {
+      if (card.isConnected) delete card.dataset.motionDir;
+    }, 680);
+    if (reduced || typeof card.animate !== 'function') return;
+
+    // Fade the whole card between its bright and dim looks (bright→dim when
+    // switching off, dim→bright when switching on) from the captured old
+    // visual to the freshly computed final style.
+    const from = motion.from;
+    const to = captureCardVisual(card);
+    const opts = { duration: 460, easing: 'cubic-bezier(0.22, 0.68, 0.25, 1)' };
+    if (from) {
+      card.animate(
+        [
+          { backgroundColor: from.cardBg, boxShadow: from.cardShadow, offset: 0 },
+          {
+            boxShadow: '0 20px 44px -18px rgba(16, 24, 40, 0.4), 0 6px 16px -8px rgba(16, 24, 40, 0.16)',
+            offset: 0.5,
+          },
+          { backgroundColor: to.cardBg, boxShadow: to.cardShadow, offset: 1 },
+        ],
+        opts
+      );
+      const body = card.querySelector('.s-body');
+      const tile = card.querySelector('.tile');
+      const name = card.querySelector('.s-name');
+      const sw = card.querySelector('.switch');
+      body.animate([{ opacity: from.bodyOpacity }, { opacity: to.bodyOpacity }], opts);
+      tile.animate([{ filter: from.tileFilter, opacity: from.tileOpacity }, { filter: to.tileFilter, opacity: to.tileOpacity }], opts);
+      name.animate([{ color: from.nameColor }, { color: to.nameColor }], opts);
+      sw.animate([{ backgroundColor: from.switchBg }, { backgroundColor: to.switchBg }], {
+        duration: 320,
+        easing: 'cubic-bezier(0.22, 0.68, 0.25, 1)',
+      });
+    }
+    const knob = card.querySelector('.switch-knob');
+    if (knob && typeof knob.animate === 'function') {
+      knob.animate(
+        towardOff
+          ? [{ transform: 'translateX(20px)' }, { transform: 'translateX(0px)' }]
+          : [{ transform: 'translateX(0px)' }, { transform: 'translateX(20px)' }],
+        { duration: 360, easing: 'cubic-bezier(0.34, 1.32, 0.64, 1)' }
+      );
+    }
+  }
+
   function render() {
     if (!app.state) return;
     const state = app.state;
@@ -1616,8 +1748,11 @@
     const active = $(`#view-${app.tab}`);
     const main = $('#main');
     const keepScroll = main.scrollTop;
+    const prevCardRects = app.tab === 'schedules' ? captureScheduleRects() : null;
     active.innerHTML = VIEW_RENDERERS[app.tab](state);
     main.scrollTop = keepScroll;
+    if (prevCardRects) animateScheduleList(prevCardRects);
+    else app.cardMotion = null;
     const nextHeroKey = heroVisualKey(state);
     app.heroKey = nextHeroKey;
     if (app.tab === 'home' && prevHeroKey && prevHeroKey !== nextHeroKey) {
@@ -1710,13 +1845,19 @@
     if (app.busyToggle.has(id)) return;
     const schedule = app.state.schedules.find((s) => s.id === id);
     if (!schedule) return;
+    const nextEnabled = !schedule.enabled;
     app.busyToggle.add(id);
+    beginCardMotion(id, nextEnabled);
     if (button) button.classList.add('is-busy');
     try {
-      const res = await api.toggleSchedule(id, !schedule.enabled);
+      const res = await api.toggleSchedule(id, nextEnabled);
       if (res && res.state) applyState(res.state);
-      if (!res || !res.ok) showToast((res && res.error) || '更新日程失败。', 'error');
+      if (!res || !res.ok) {
+        app.cardMotion = null;
+        showToast((res && res.error) || '更新日程失败。', 'error');
+      }
     } catch (error) {
+      app.cardMotion = null;
       showToast('更新日程失败。', 'error');
     } finally {
       app.busyToggle.delete(id);
@@ -3381,15 +3522,18 @@
       const nextEnabled = !schedule.enabled;
       if (app.busyToggle.has(id)) return;
       app.busyToggle.add(id);
+      beginCardMotion(id, nextEnabled);
       try {
         const res = await api.toggleSchedule(id, nextEnabled);
         if (!res || !res.ok) {
+          app.cardMotion = null;
           showToast((res && res.error) || '更新日程失败。', 'error');
           return;
         }
         applyState(res.state);
         showToast(nextEnabled ? `已启用「${schedule.name}」` : `已停用「${schedule.name}」`, 'success');
       } catch (error) {
+        app.cardMotion = null;
         showToast('更新日程失败。', 'error');
       } finally {
         app.busyToggle.delete(id);

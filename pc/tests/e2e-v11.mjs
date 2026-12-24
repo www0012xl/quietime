@@ -871,6 +871,77 @@ try {
   assert.deepEqual(pageErrors, [], 'no page errors in pending restore profile');
   await close();
 
+  /* ================= profile 5: schedule toggle motion ================= */
+  freshProfile('v123-sched-motion');
+  await launch();
+  await win.evaluate(async () => {
+    const mk = (p) => window.quietime.createSchedule(p);
+    await mk({ name: '动效甲', action: 'mute', hour: 18, minute: 0, restore: false, durationMin: 30, repeat: { type: 'daily' }, enabled: true });
+    await mk({ name: '动效乙', action: 'mute', hour: 8, minute: 0, restore: false, durationMin: 30, repeat: { type: 'daily' }, enabled: true });
+    await mk({ name: '动效丙', action: 'mute', hour: 12, minute: 0, restore: false, durationMin: 30, repeat: { type: 'daily' }, enabled: true });
+  });
+  await win.waitForTimeout(500);
+  await win.click('[data-action="nav"][data-tab="schedules"]');
+  await win.waitForTimeout(500);
+
+  await test('toggling a schedule plays bright↔dim fade, lifts the card and FLIPs the list both ways', async () => {
+    const cards = win.locator('#view-schedules .schedule-card');
+    assert.equal(await cards.count(), 3);
+    const target = await cards.nth(1).locator('.s-name').innerText();
+    const probe = (dir) =>
+      win.evaluate(({ targetName, dir }) => {
+        const list = [...document.querySelectorAll('#view-schedules .schedule-card')];
+        const el = list.find((c) => c.querySelector('.s-name').textContent === targetName);
+        if (!el) return { missing: true };
+        const anims = document.getAnimations();
+        const isCard = (a, node) => a.effect && a.effect.target === node;
+        const isBody = (a) => a.effect && a.effect.target && a.effect.target.classList && a.effect.target.classList.contains('s-body');
+        return {
+          dir: el.dataset.motionDir || '',
+          off: el.classList.contains('is-off'),
+          lifted: el.classList.contains('is-reordering'),
+          last: list[list.length - 1] === el,
+          flips: anims.filter((a) => !isCard(a, el) && a.effect && a.effect.target && a.effect.target.classList && a.effect.target.classList.contains('schedule-card')).length,
+          fade: anims.some((a) => isCard(a, el) && a.effect.getTiming().duration === 460),
+          body: anims.some((a) => isBody(a) && a.effect.target.closest('.schedule-card') === el),
+          knob: anims.some((a) => isCard(a, el.querySelector('.switch-knob'))),
+        };
+      }, { targetName: target, dir });
+
+    await cards.nth(1).locator('.switch').click();
+    await win.waitForFunction(() => Boolean(document.querySelector('.schedule-card[data-motion-dir="off"]')), null, { timeout: 2500 });
+    const off = await probe('off');
+    assert.equal(off.dir, 'off');
+    assert.equal(off.off, true);
+    assert.equal(off.lifted, true, 'toggled-off card lifts while gliding to the disabled section');
+    assert.equal(off.last, true, 'toggled-off card lands at the end of the list');
+    assert.ok(off.flips >= 1, 'other cards FLIP to their new positions');
+    assert.equal(off.fade, true, 'card surface fades bright→dim');
+    assert.equal(off.body, true, 'card content fades bright→dim');
+    assert.equal(off.knob, true, 'switch knob slides off');
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v123-toggle-off.png') });
+    await win.waitForTimeout(750);
+
+    await win.locator('#view-schedules .schedule-card', { hasText: target }).locator('.switch').click();
+    await win.waitForFunction(() => Boolean(document.querySelector('.schedule-card[data-motion-dir="on"]')), null, { timeout: 2500 });
+    const on = await probe('on');
+    assert.equal(on.dir, 'on');
+    assert.equal(on.off, false);
+    assert.equal(on.lifted, true, 're-enabled card lifts while gliding back to its slot');
+    assert.equal(on.last, false, 're-enabled card leaves the disabled section');
+    assert.ok(on.flips >= 1, 'other cards FLIP back');
+    assert.equal(on.fade, true, 'card surface fades dim→bright');
+    assert.equal(on.body, true, 'card content fades dim→bright');
+    assert.equal(on.knob, true, 'switch knob slides on');
+    await win.screenshot({ path: path.join(shotsDir, 'e2e-v123-toggle-on.png') });
+    await win.waitForTimeout(750);
+    const order = await win.evaluate(() => [...document.querySelectorAll('#view-schedules .schedule-card')].map((c) => c.querySelector('.s-name').textContent));
+    assert.equal(order[1], target, 're-enabled card returns to its sorted slot');
+    logStep('toggle off/on: card fades bright↔dim, lifts above rows and FLIP-reorders while other cards glide');
+  });
+  assert.deepEqual(pageErrors, [], 'no page errors in schedule motion profile');
+  await close();
+
   console.log(`\n${passed} v1.1 test group(s) passed.`);
 } catch (error) {
   console.error('\nE2E v1.1 FAILED:', error);
