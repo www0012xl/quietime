@@ -75,6 +75,8 @@
 
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+  const prefersReducedMotion = () =>
+    Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 
   const pad2 = (n) => String(n).padStart(2, '0');
 
@@ -470,6 +472,11 @@
     interactiveAt: 0,
     audioPollTimer: null,
     heroKey: null,
+    renderedTab: null,
+    navSig: null,
+    navTab: null,
+    navReady: false,
+    activeBoxKey: null,
     overrideKind: 'off',
     overrideDate: '',
     hotkeyCapture: null,
@@ -496,6 +503,63 @@
   /* Rendering: chrome                                                   */
   /* ------------------------------------------------------------------ */
 
+  function positionNavPill(animate) {
+    const nav = $('#nav');
+    const pill = nav && nav.querySelector('.nav-pill');
+    const active = nav && nav.querySelector('.nav-item.active');
+    if (!pill || !active) return;
+    const place = () => {
+      pill.style.height = `${active.offsetHeight}px`;
+      pill.style.transform = `translate3d(0, ${active.offsetTop}px, 0)`;
+    };
+    if (!animate) {
+      pill.style.transition = 'none';
+      place();
+      void pill.offsetWidth;
+      pill.style.transition = '';
+    } else {
+      place();
+    }
+    pill.classList.add('is-visible');
+  }
+
+  const VIEW_ENTER_SELECTORS = {
+    home: ['.page-head', '.hero', '.quick-card'],
+    schedules: ['.page-head', '.section-head', '.schedule-list > .schedule-card', '.empty'],
+    timer: ['.page-head', '.timer-wrap > .timer-card'],
+    templates: ['.page-head', '.feature-card', '.template-grid > .template-card'],
+    settings: ['.page-head', '.settings-wrap > *'],
+  };
+
+  function animateViewEnter(view) {
+    if (!view || prefersReducedMotion() || typeof view.animate !== 'function') return;
+    const tab = view.dataset.view || app.tab;
+    const selectors = VIEW_ENTER_SELECTORS[tab] || ['.page-head'];
+    const seen = new Set();
+    let index = 0;
+    for (const selector of selectors) {
+      for (const el of $$(selector, view)) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        const delay = Math.min(index * 38, 300);
+        index += 1;
+        const head = el.classList.contains('page-head');
+        el.animate(
+          [
+            { opacity: 0, transform: head ? 'translate3d(0, -8px, 0)' : 'translate3d(0, 14px, 0) scale(0.992)' },
+            { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+          ],
+          {
+            duration: head ? 320 : 380,
+            delay,
+            easing: 'cubic-bezier(0.22, 0.86, 0.28, 1)',
+            fill: 'backwards',
+          }
+        );
+      }
+    }
+  }
+
   function renderChrome() {
     const state = app.state;
     const audio = state.audio || { ok: false, muted: false, volume: 0 };
@@ -508,16 +572,31 @@
       { tab: 'templates', label: '模板', icon: 'sparkles', badge: '' },
       { tab: 'settings', label: '设置', icon: 'sliders', badge: '' },
     ];
-    $('#nav').innerHTML = navItems
-      .map(
-        (item) => `
-        <button class="nav-item ${app.tab === item.tab ? 'active' : ''}" type="button" data-action="nav" data-tab="${item.tab}" ${
-          app.tab === item.tab ? 'aria-current="page"' : ''
-        }>
+    const nav = $('#nav');
+    const navSig = navItems.map((item) => `${item.tab}:${item.label}:${item.icon}:${item.badge}`).join('|');
+    if (nav && app.navSig !== navSig) {
+      nav.innerHTML = `<span class="nav-pill" aria-hidden="true"></span>${navItems
+        .map(
+          (item) => `
+        <button class="nav-item" type="button" data-action="nav" data-tab="${item.tab}">
           ${icon(item.icon)}<span>${item.label}</span>${item.badge ? `<span class="nav-badge">${item.badge}</span>` : ''}
         </button>`
-      )
-      .join('');
+        )
+        .join('')}`;
+      app.navSig = navSig;
+    }
+    const navChanged = Boolean(app.navReady && app.navTab && app.navTab !== app.tab);
+    if (nav) {
+      $$('.nav-item', nav).forEach((button) => {
+        const active = button.dataset.tab === app.tab;
+        button.classList.toggle('active', active);
+        if (active) button.setAttribute('aria-current', 'page');
+        else button.removeAttribute('aria-current');
+      });
+      positionNavPill(navChanged);
+    }
+    app.navTab = app.tab;
+    app.navReady = true;
 
     const offline = !audio.ok;
     const muted = audio.ok && audio.muted;
@@ -541,7 +620,7 @@
         }</span>
       </button>`;
 
-    $('#versionFoot').textContent = `v${state.version || '1.2.3'}`;
+    $('#versionFoot').textContent = `v${state.version || '1.2.4'}`;
   }
 
   /* ------------------------------------------------------------------ */
@@ -658,7 +737,7 @@
         ? `每轮专注 ${focus.focusMin} 分 · 休息 ${focus.breakMin} 分`
         : `休息 ${focus.breakMin} 分钟，随后继续专注`;
       activeHtml = `
-        <div class="active-box ${inFocus ? 'is-focus' : 'is-break'}" id="activeBox" data-kind="focus">
+        <div class="active-box ${inFocus ? 'is-focus' : 'is-break'}" id="activeBox" data-kind="focus" data-active-key="focus:${esc(focus.id)}:${focus.phase}:${focus.cycle}">
           <div class="active-top">
             <span class="active-kicker">${icon(inFocus ? 'zap' : 'coffee')}<span>${
               inFocus ? '专注中' : '休息中'
@@ -689,7 +768,7 @@
         </div>`;
     } else if (pending) {
       activeHtml = `
-        <div class="active-box is-pending" id="activeBox" data-kind="pending-restore">
+        <div class="active-box is-pending" id="activeBox" data-kind="pending-restore" data-active-key="pending-restore">
           <div class="active-top">
             <span class="active-kicker">${icon('volume2')}<span>恢复声音 · 自动重试中</span></span>
             <span class="active-end">已重试 ${Number(pending.attempts) || 0} 次</span>
@@ -706,7 +785,7 @@
       const pct = progressPct(sessionsStart, sessionsEnd, now);
       const extra = sessions.length > 1 ? ` · 另有 ${sessions.length - 1} 个会话` : '';
       activeHtml = `
-        <div class="active-box" id="activeBox" data-kind="session">
+        <div class="active-box" id="activeBox" data-kind="session" data-active-key="session:${esc(latestSession.id)}">
           <div class="active-top">
             <span class="active-kicker">${icon('moon')}<span>${esc(latestSession.label)}${extra}</span></span>
             <span class="active-end">${formatSessionEnd(sessionsEnd, now)} 自动恢复</span>
@@ -732,7 +811,7 @@
     } else if (awake) {
       const pct = progressPct(awake.startedAt, awake.endAt, now);
       activeHtml = `
-        <div class="active-box is-awake" id="activeBox" data-kind="awake">
+        <div class="active-box is-awake" id="activeBox" data-kind="awake" data-active-key="awake:${esc(awake.id)}">
           <div class="active-top">
             <span class="active-kicker">${icon('sun')}<span>保持唤醒 · ${esc(awake.label)}</span></span>
             <span class="active-end">至 ${formatClockTime(awake.endAt)}${esc(AFTER_ACTION_SHORT[awake.afterAction] || '')}</span>
@@ -1562,7 +1641,7 @@
             <div class="about-name">静刻<span>Quietime</span></div>
             <div class="about-desc">按时，把世界调成静音。<br />本地运行 · 无需账户 · 不联网</div>
           </div>
-          <div class="about-ver">v${esc(state.version || '1.2.3')}</div>
+          <div class="about-ver">v${esc(state.version || '1.2.4')}</div>
         </div>
       </div>`;
   }
@@ -1639,16 +1718,34 @@
   function animateScheduleList(prevRects) {
     const view = $('#view-schedules');
     if (!view) return;
-    const reduced = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    const reduced = prefersReducedMotion();
     const cards = Array.from(view.querySelectorAll('.schedule-card'));
     const motion = app.cardMotion;
     app.cardMotion = null;
 
     // FLIP: cards that changed position glide from their old spot to the new one.
     if (!reduced) {
+      let addedIndex = 0;
       for (const card of cards) {
         const prev = prevRects.get(card.dataset.id);
-        if (!prev) continue;
+        if (!prev) {
+          // A schedule that was just created in this tab pops into the list.
+          if (!motion) {
+            card.animate(
+              [
+                { opacity: 0, transform: 'translate3d(0, -10px, 0) scale(0.97)' },
+                { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+              ],
+              {
+                duration: 360,
+                delay: Math.min(addedIndex * 40, 120),
+                easing: 'cubic-bezier(0.22, 0.9, 0.28, 1.12)',
+              }
+            );
+            addedIndex += 1;
+          }
+          continue;
+        }
         const next = card.getBoundingClientRect();
         const dy = prev.top - next.top;
         const dx = prev.left - next.left;
@@ -1748,16 +1845,31 @@
     const active = $(`#view-${app.tab}`);
     const main = $('#main');
     const keepScroll = main.scrollTop;
-    const prevCardRects = app.tab === 'schedules' ? captureScheduleRects() : null;
+    const enteringTab = app.renderedTab !== app.tab;
+    const prevCardRects = app.tab === 'schedules' && !enteringTab ? captureScheduleRects() : null;
     active.innerHTML = VIEW_RENDERERS[app.tab](state);
     main.scrollTop = keepScroll;
     if (prevCardRects) animateScheduleList(prevCardRects);
     else app.cardMotion = null;
+    if (enteringTab) animateViewEnter(active);
     const nextHeroKey = heroVisualKey(state);
     app.heroKey = nextHeroKey;
-    if (app.tab === 'home' && prevHeroKey && prevHeroKey !== nextHeroKey) {
+    if (!enteringTab && app.tab === 'home' && prevHeroKey && prevHeroKey !== nextHeroKey) {
       playHeroTransition(active, prevHeroKey, nextHeroKey);
     }
+    const box = $('#activeBox', active);
+    const boxKey = box ? box.dataset.activeKey || '' : '';
+    if (!enteringTab && box && boxKey && boxKey !== app.activeBoxKey && !prefersReducedMotion()) {
+      box.animate(
+        [
+          { opacity: 0, transform: 'translate3d(0, -7px, 0) scale(0.97)' },
+          { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+        ],
+        { duration: 380, easing: 'cubic-bezier(0.22, 1.12, 0.32, 1)' }
+      );
+    }
+    app.activeBoxKey = boxKey || null;
+    app.renderedTab = app.tab;
     syncTimerTicker();
     tickCountdowns();
   }

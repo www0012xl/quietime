@@ -942,6 +942,112 @@ try {
   assert.deepEqual(pageErrors, [], 'no page errors in schedule motion profile');
   await close();
 
+  /* ================= profile 6: overall motion polish ================= */
+  freshProfile('v124-motion-polish');
+  await launch();
+
+  await test('tab transitions stagger content, slide the nav pill and stagger context-menu items', async () => {
+    await win.evaluate(async () => {
+      const mk = (p) => window.quietime.createSchedule(p);
+      await mk({ name: '动效示例一', action: 'mute', hour: 18, minute: 0, restore: false, durationMin: 30, repeat: { type: 'daily' }, enabled: true });
+      await mk({ name: '动效示例二', action: 'mute', hour: 8, minute: 0, restore: false, durationMin: 30, repeat: { type: 'daily' }, enabled: true });
+    });
+    await win.waitForTimeout(400);
+    const pillBefore = await win.evaluate(() => {
+      const pill = document.querySelector('.nav-pill');
+      return { exists: Boolean(pill), transform: pill ? pill.style.transform : '' };
+    });
+    assert.equal(pillBefore.exists, true, 'sliding nav pill exists');
+    assert.match(pillBefore.transform, /translate3d\(0px, 0px, 0px\)/);
+
+    await win.click('[data-action="nav"][data-tab="schedules"]');
+    const enter = await win.evaluate(() => {
+      const view = document.querySelector('#view-schedules');
+      const pill = document.querySelector('.nav-pill');
+      const cards = [...view.querySelectorAll('.schedule-card')];
+      const running = view.getAnimations({ subtree: true }).filter((a) => a.playState === 'running');
+      return {
+        running: running.length,
+        cardStagger: cards.some((c) => c.getAnimations().some((a) => a.playState === 'running')),
+        pillTransform: pill ? pill.style.transform : '',
+        activeTab: document.querySelector('.nav-item.active')?.dataset.tab,
+      };
+    });
+    assert.equal(enter.activeTab, 'schedules');
+    assert.ok(enter.running >= 2, 'page-head / content stagger animations are running on tab enter');
+    assert.notEqual(enter.pillTransform, pillBefore.transform, 'nav pill glides to the newly active item');
+    await win.waitForTimeout(800);
+
+    await win.locator('.schedule-card').first().click({ button: 'right' });
+    await win.waitForSelector('.ctx-menu');
+    const menu = await win.evaluate(() => {
+      const items = [...document.querySelectorAll('.ctx-menu > .ctx-item')];
+      return {
+        items: items.length,
+        itemAnims: items.filter((el) => el.getAnimations().some((a) => a.animationName === 'ctxItemIn')).length,
+        menuAnim: document.querySelector('.ctx-menu').getAnimations().some((a) => a.animationName === 'ctxIn'),
+      };
+    });
+    assert.ok(menu.items >= 5);
+    assert.equal(menu.menuAnim, true, 'context menu uses the springy ctxIn entrance');
+    assert.equal(menu.itemAnims, menu.items, 'every context-menu item fades/slides in stagger order');
+    await win.keyboard.press('Escape');
+    await win.waitForTimeout(300);
+    logStep('tab enter staggers content with the sliding nav pill; context menu items stagger in');
+  });
+
+  await test('active session cards pop in, template hover micro-effects run and reduced motion opts out', async () => {
+    await win.click('[data-action="nav"][data-tab="home"]');
+    await win.waitForTimeout(750);
+    await win.locator('#quickPanel .qchip').first().click();
+    await win.waitForSelector('#activeBox', { timeout: 5000 });
+    const box = await win.evaluate(() => {
+      const el = document.querySelector('#activeBox');
+      return {
+        key: el.dataset.activeKey || '',
+        anims: el.getAnimations().filter((a) => a.playState === 'running').map((a) => a.effect.getTiming().duration),
+      };
+    });
+    assert.match(box.key, /^session:/);
+    assert.ok(box.anims.includes(380), 'active box pops in with the 380ms spring entrance');
+    await waitAudio((s) => s.muted === true);
+    await win.click('#activeBox [data-action="restore-all"]');
+    await waitAudio((s) => s.muted === false);
+    await win.waitForTimeout(500);
+
+    await win.click('[data-action="nav"][data-tab="templates"]');
+    await win.waitForTimeout(800);
+    const card = win.locator('.template-card').first();
+    await card.hover();
+    await win.waitForTimeout(380);
+    const hover = await win.evaluate(() => {
+      const c = document.querySelector('.template-card');
+      return {
+        card: getComputedStyle(c).transform,
+        glyph: getComputedStyle(c.querySelector('.t-glyph')).transform,
+        time: getComputedStyle(c.querySelector('.t-art-time')).transform,
+      };
+    });
+    assert.notEqual(hover.card, 'none', 'template card lifts on hover');
+    assert.notEqual(hover.glyph, 'none', 'template glyph tilts/scales on hover');
+    assert.notEqual(hover.time, 'none', 'template time nudges on hover');
+
+    await win.emulateMedia({ reducedMotion: 'reduce' });
+    await win.click('[data-action="nav"][data-tab="home"]');
+    await win.waitForTimeout(120);
+    const reduced = await win.evaluate(() => ({
+      media: matchMedia('(prefers-reduced-motion: reduce)').matches,
+      running: document.querySelector('#view-home').getAnimations({ subtree: true }).filter((a) => a.playState === 'running').length,
+    }));
+    assert.equal(reduced.media, true);
+    assert.equal(reduced.running, 0, 'reduced-motion skips view/content entrance animations');
+    await win.emulateMedia({ reducedMotion: 'no-preference' });
+    await win.waitForTimeout(200);
+    logStep('active box pops in, template hover micro-effects run and prefers-reduced-motion skips motion');
+  });
+  assert.deepEqual(pageErrors, [], 'no page errors in motion polish profile');
+  await close();
+
   console.log(`\n${passed} v1.1 test group(s) passed.`);
 } catch (error) {
   console.error('\nE2E v1.1 FAILED:', error);
